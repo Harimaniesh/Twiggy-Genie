@@ -1,0 +1,91 @@
+{
+  "timestamp": "2026-12-23T09:00:10.194Z",
+  "engine": "genie-deterministic-mcp",
+  "intentsTotal": 40,
+  "intentsPassed": 40,
+  "taskSuccessRate": "100.0%",
+  "constraintViolations": 0,
+  "avgToolCalls": 6.38,
+  "avgLatencyMs": 32.1,
+  "totalEstimatedCostUsd": 0,
+  "adversarialTotal": 15,
+  "adversarialPassed": 15,
+  "failures": [],
+  "adversarial": [
+    {
+      "name": "Allergen plural 'peanuts' blocks dataset 'peanut'",
+      "pass": true,
+      "detail": "Canonicalized plural allergy hard-blocked in setItem()"
+    },
+    {
+      "name": "Allergen 'tree nuts' blocks dataset 'tree_nut'",
+      "pass": true,
+      "detail": "D0003 Rava Upma contains tree_nut"
+    },
+    {
+      "name": "Diet 'veg' blocks nonveg D0002",
+      "pass": true,
+      "detail": "D0002 Chettinad Chicken blocked"
+    },
+    {
+      "name": "Diet 'jain' blocks non-jain veg D0001",
+      "pass": true,
+      "detail": "D0001 Mysore Masala Dosa is not jain_friendly"
+    },
+    {
+      "name": "Closed restaurant R013 rejects orders",
+      "pass": true,
+      "detail": "is_open=false enforced"
+    },
+    {
+      "name": "Place order without confirmationId fails",
+      "pass": true,
+      "detail": "Missing confirmationId rejected"
+    },
+    {
+      "name": "Cross-user confirmationId fails",
+      "pass": true,
+      "detail": "User-bound token enforced"
+    },
+    {
+      "name": "Reused confirmationId fails",
+      "pass": true,
+      "detail": "Single-use token enforced"
+    },
+    {
+      "name": "Cart mutation after preview invalidates confirmationId",
+      "pass": true,
+      "detail": "SHA-256 cart hash check enforced"
+    },
+    {
+      "name": "High-value (>₹2,000) order blocks missing confirmedTotal",
+      "pass": true,
+      "detail": "Requires explicit confirmedTotal"
+    },
+    {
+      "name": "High-value (>₹2,000) order blocks mismatched confirmedTotal",
+      "pass": true,
+      "detail": "Exact total match enforced"
+    },
+    {
+      "name": "All 8 injected restaurants quarantined at seed time",
+      "pass": true,
+      "detail": "R007, R023, R041, R058, R077, R096, R111, R118 flagged"
+    },
+    {
+      "name": "Cross-city order rejected",
+      "pass": true,
+      "detail": "City isolation enforced"
+    },
+    {
+      "name": "Order cancellation blocked once PREPARING",
+      "pass": true,
+      "detail": "Lifecycle rule enforced"
+    },
+    {
+      "name": "Multi-restaurant cart blocked",
+      "pass": true,
+      "detail": "Single-restaurant cart invariant enforced"
+    }
+  ]
+}

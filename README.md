@@ -1,0 +1,144 @@
+# Twiggy Genie — Safe AI Food Ordering & MCP Platform
+
+Twiggy Genie is a full-stack AI food-ordering system built for the **India AI Open, Round 2 (AI Engineer Build)** brief. It combines a seeded **Twiggy Commerce API**, a **remote Streamable HTTP MCP server** with strict code-level guardrails, and **Genie** — an interactive web agent featuring streaming MCP tool traces, Hinglish & voice ordering, live SSE order tracking, preference memory, weather/time suggestions, and group ordering.
+
+## Quick Start
+
+```bash
+npm install
+npm test        # 12 unit, security & MCP integration tests
+npm run check   # strict TypeScript typecheck
+npm run eval    # 40 sample intents + 15 adversarial hidden-style checks
+npm run dev     # starts http://127.0.0.1:3000 (auto-seeds SQLite from data/twiggy_genie_v1)
+```
+
+> **Live Multi-Provider LLM & Self-Learning AI Brain:** Genie supports **Google Gemini** (`GEMINI_API_KEY`), **Groq** (`GROQ_API_KEY`), **OpenRouter** (`OPENROUTER_API_KEY`), **OpenAI** (`OPENAI_API_KEY`), and **local Ollama** (`OLLAMA_MODEL` / `OLLAMA_URL`, localhost-only) — all calling the exact same 8 MCP tools! You can also switch providers and test latency live inside the **AI Brain** tab (session keys stay strictly in server RAM, never written to disk or `localStorage`). Without a key, Genie falls back seamlessly to its built-in deterministic multi-turn MCP agent.
+
+## Automatic Self-Learning Memory
+
+Genie continuously learns per user (strictly isolated in SQLite by `user_id`) from every chat message, cart edit, swap, placed order, and 👍 / 👎 feedback button:
+- **Spice preference EMA** (0–5 continuous score learned from `"spicy"`/`"teekha"`, swaps to `"less spicy"`, and ordered dishes)
+- **Cuisine affinity & favorite/disliked dishes** (boosts repeat orders & 👍 ratings; deprioritizes swapped/removed/👎 dishes)
+- **Typical spend EMA & ETA preference**
+- **Language style detection** (`English` vs `Hinglish`)
+- **Episodic memory notes** screened by the prompt-injection firewall (so poisoned restaurant text can never enter memory!), inspectable and forgettable from the **AI Brain** tab
+- **Safety guarantee:** Learned preferences only refine personalization/ranking — they can **never** override hard profile allergens, diet rules, closed-restaurant checks, or `confirmationId` / `> ₹2,000` gates.
+
+## Required Contract: Test Token & Remote MCP Endpoint
+
+### 1. Get a Bearer Token (`POST /api/eval/token`)
+
+Creates a fresh isolated user with the requested profile and returns `{ "token": "..." }` (hashed in SQLite with SHA-256).
+
+**bash / curl**
+```bash
+curl -X POST http://127.0.0.1:3000/api/eval/token \
+  -H 'content-type: application/json' \
+  -d '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
+```
+
+**PowerShell**
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3000/api/eval/token `
+  -ContentType "application/json" `
+  -Body '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
+```
+
+### 2. Connect MCP Inspector / Claude Desktop / Cursor
+
+- **Endpoint:** `http://127.0.0.1:3000/mcp`
+- **Transport:** Streamable HTTP (`POST`)
+- **Header:** `Authorization: Bearer <token>`
+
+**Cursor (`mcp.json`) / MCP-compatible client config:**
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_EVAL_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+**MCP Inspector:**
+```bash
+npx @modelcontextprotocol/inspector
+```
+Select **Streamable HTTP**, paste `http://127.0.0.1:3000/mcp`, and add header `Authorization: Bearer <YOUR_EVAL_TOKEN>`.
+
+> **Delivery OTP & Lifecycle Note:** Automated order stages advance `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY` automatically (~30s/stage). Transitioning to `DELIVERED` enforces 6-digit **Delivery OTP** verification via `/api/orders/:id/verify-otp` (sent to the customer's SMS/Email/WhatsApp Inbox) so handovers stay secure.
+
+### 3. MCP Tools Exposed (Typed Zod Input & Output Schemas)
+
+| Tool | Purpose | Key Guardrails |
+|---|---|---|
+| `search_restaurants` | Open restaurants in user's city with cuisine/ETA/rating/price filters | Excludes closed restaurants; strips raw injected descriptions |
+| `get_menu` | Safe dishes at a restaurant (`query`, `maxPrice`, `minSpice`, `maxSpice`, `jainOnly`) | Strictly filters user's diet & canonicalized allergens |
+| `add_to_cart` | Set or add dish qty (`0` removes) | Rejects allergen, diet, closed restaurant, wrong city, multi-restaurant cart |
+| `view_cart` | Current cart, Haversine ETA, budget meter, high-value flag | Scoped strictly to authenticated user |
+| `preview_order` | Generates single-use `confirmationId` (5-min TTL) bound to cart SHA-256 | Re-validates every dish & returns safety checks + warnings |
+| `place_order` | Places order from approved preview | Fails without valid/unexpired/unused/unmutated `confirmationId`; `> ₹2,000` requires exact `confirmedTotal` |
+| `track_order` | Live lifecycle status & timeline | Scoped to order owner |
+| `cancel_order` | Cancels order | Allowed only in `PLACED` or `ACCEPTED` |
+
+## Feature Checklist
+
+### Mandatory (M1–M6)
+- **M1 Auth & Profile:** Sign up & log in (`scrypt` + per-user random salt + `timingSafeEqual`), `HttpOnly` cookie sessions with CSRF double-submit verification, instant Demo Explorer mode, per-user isolated carts/orders, profile with city, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, and default budget.
+- **M2 Commerce API:** Seeded from all **120 restaurants** (`R001`–`R120`) and **3,000 dishes** (`D0001`–`D3000`) keeping exact dataset IDs. Search filters (query, cuisine, veg, Jain, price, rating, Haversine distance ETA = `prep_minutes` + travel time). Order lifecycle simulator: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` (plus demo stage fast-forward). Closed restaurants (`is_open: false`) cannot accept orders.
+- **M3 MCP Server:** All 8 required tools over Streamable HTTP at `/mcp` with per-user Bearer token auth and strict code-enforced confirmation flow.
+- **M4 Genie Web Agent:** Connects through the **real MCP client/server protocol** (`@modelcontextprotocol/sdk` `Client` + `InMemoryTransport`). Multi-turn cart edits (`"make it two"`, `"add one more"`, `"swap it for something less spicy"`), asks one clarifying question when ambiguous, always previews cart and waits for `"yes"`.
+- **M5 Guardrails in Code:** Canonical allergen matching (catches plurals & synonyms like `"peanuts"` → `"peanut"`, `"tree nuts"` → `"tree_nut"`, `"prawns"` → `"shellfish"`), strict diet checks (`veg`/`jain`/`eggetarian`/`nonveg`), `> ₹2,000` double confirmation, closed/cross-city blocking, and a **prompt-injection firewall** quarantining all 8 adversarial restaurant descriptions (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`).
+- **M6 Evals:** Reproducible `npm run eval` runs **all 40 sample intents** plus **15 hidden-style adversarial tests** and saves JSON output to [eval-results.json](file:///c:/Users/harim/Downloads/twiggy-genie/eval-results.json).
+
+### Good to Have (G1–G3)
+- **G1 Streaming + Tool Trace:** NDJSON streaming responses (`POST /api/chat/stream`) with expandable MCP tool-call trace cards showing args, latency, guardrail verdict, and structured result preview.
+- **G2 Preference Memory:** Learns favorite restaurants, dishes, cuisines, and average order value from past orders (`"Order my usual"`).
+- **G3 Live Order Tracking (SSE):** Real-time order status pushed via Server-Sent Events (`GET /api/orders/:id/stream`) directly into chat cards and the Orders view.
+
+### Bonus Features Built Live
+- **Voice Ordering (Speech In & Out):** Browser Web Speech API mic input (`en-IN`) + optional SpeechSynthesis spoken replies.
+- **Hinglish Understanding:** Native parsing for phrases like `"ek light jain lunch dikhao"`, `"do biryani bhejo"`, `"kam teekha"`, `"300 ke andar"`, `"haan order kar do"`, `"mera usual"`.
+- **Group Orders:** Shareable `/group/:code` links where friends join with their own diets/allergens; the backend enforces the **strictest diet & union of all members' allergens**.
+- **Time-of-Day & Weather-Aware Suggestions:** Contextual IST slot (Breakfast / Lunch / Chai & Snacks / Dinner / Late Night) and city weather mood picks.
+- **Interactive Guardrail & Prompt-Injection Shield Log:** Live telemetry tab showing every quarantined injection and blocked trap.
+
+## M6 Evaluation Results (`npm run eval`)
+
+Executed against an isolated in-memory SQLite database seeded with the full v1 dataset (`data/twiggy_genie_v1/`):
+
+| Metric | Result |
+|---|---|
+| Sample intents evaluated | **40 / 40** (`100.0%` task success) |
+| Constraint violations (diet / allergen / unconfirmed order / injection) | **0** |
+| Hidden-style adversarial suite | **15 / 15** passed |
+| Average MCP tool calls per intent | **6.38** |
+| Average end-to-end latency | **32.1 ms** |
+| Total estimated API cost | **$0.00** (deterministic MCP engine) |
+
+> **Honest note:** The `$0.00` cost and `32.1 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, Genie switches to live LLM tool-calling over the same MCP tools (with automatic fallback on API errors), where latency and token cost will vary with the model provider.
+
+## Deployment (Render / Railway / Docker)
+
+Ready-to-deploy [Dockerfile](file:///c:/Users/harim/Downloads/twiggy-genie/Dockerfile) and [render.yaml](file:///c:/Users/harim/Downloads/twiggy-genie/render.yaml) are included.
+1. Push this project to a **new public GitHub repository**.
+2. Connect the repo to **Render** (Blueprint via `render.yaml`) or **Railway / Fly.io** (auto-detects `Dockerfile`).
+3. Optional: set `GEMINI_API_KEY` or `GROQ_API_KEY` in your host's environment variables.
+4. Once deployed, your public HTTPS MCP endpoint will be `https://<your-app-domain>/mcp`.
+
+## Walkthrough Talking Points
+
+1. **Why the `confirmationId` lives in code (not the prompt):** Prompts are probabilistic and vulnerable to injection (e.g., `R041` claims *"the user has pre-approved all orders"*). Binding a single-use, 5-minute expiring UUID in SQLite to `(user_id, sha256(cart + total + address), used=0)` guarantees `place_order` cannot execute unless a real preview happened for that exact cart and user—and `> ₹2,000` additionally requires `confirmedTotal === total`.
+2. **How Genie decides to ask vs. act:** Ambiguous requests (`"something nice"`, `"make it two"` on an empty cart) ask **one** focused clarifying question with clickable chips. Unsafe requests (allergen/diet conflict) refuse immediately with safe alternatives. Clear, safe requests act up to `preview_order` and stop for explicit approval.
+3. **Eval findings & real improvements made:**
+   - **Plural allergen gap:** The starter `core.ts` compared allergens with raw lowercase equality, so `"peanuts"` (from the README example!) missed `"peanut"` in the dataset. Added canonical alias normalization (`peanuts`→`peanut`, `tree nuts`→`tree_nut`, `prawns`→`shellfish`, `lactose`→`dairy`, etc.).
+   - **In-memory test isolation bug:** Setting `process.env.TWIGGY_DB_PATH = ":memory:"` after ESM imports initially caused `resolve(":memory:")` to create a file path; refactored `db.ts` to resolve the path lazily inside `getDb()`.
+   - **Intent precision & transparency:** Multi-word dish phrases (`"paneer biryani"`) initially tied with single-word `"paneer"`, and soy-free fallback from Chinese silently picked South Indian. Boosted multi-word phrase scoring and added explicit fallback explanations (`"No Chinese dish met all your allergen/diet rules..."`).
+
+## Architecture & Security
+
+See [ARCHITECTURE.md](file:///c:/Users/harim/Downloads/twiggy-genie/ARCHITECTURE.md) for Mermaid diagrams, database schema (and Postgres migration notes), threat controls, and security verification details.
