@@ -2,16 +2,8 @@ import express, { type Request, type Response, type NextFunction } from "express
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-
-// Load local .env automatically (Node 24 built-in) before reading secrets / DB paths.
-const envFilePath = resolve(process.cwd(), ".env");
-if (existsSync(envFilePath) && typeof (process as any).loadEnvFile === "function") {
-  try {
-    (process as any).loadEnvFile(envFilePath);
-  } catch {
-    // ignore malformed optional .env entries
-  }
-}
+import { loadLocalEnv } from "./env.js";
+loadLocalEnv();
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as core from "./core.js";
@@ -1018,6 +1010,56 @@ app.post("/api/orders/:id/advance", requireAuth, (req: AuthedReq, res) => {
     res.json(core.advanceOrderStage(req.user!, req.params.id));
   } catch (err) {
     handleError(res, err);
+  }
+});
+
+app.post("/api/orders/:id/reorder", requireAuth, (req: AuthedReq, res) => {
+  try {
+    res.json(core.reorderPastOrder(req.user!, req.params.id));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.get("/api/analytics", requireAuth, (req: AuthedReq, res) => {
+  try {
+    res.json(core.getUserAnalytics(req.user!));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.post("/api/mcp/config", requireAuth, rateLimit(20), (req: AuthedReq, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const p = req.user!.profile;
+    const token = core.createUser({
+      diet: p.diet,
+      allergens: p.allergens,
+      city: p.city,
+      budget: p.budget,
+      address: p.address,
+    });
+    const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
+    const host = String(req.headers["x-forwarded-host"] || req.get("host") || "127.0.0.1:3000").split(",")[0].trim();
+    const mcpUrl = `${proto}://${host}/mcp`;
+    const cursorConfig = {
+      mcpServers: {
+        "twiggy-genie": {
+          url: mcpUrl,
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      },
+    };
+    return void res.json({
+      mcpUrl,
+      token,
+      cursorConfig,
+      inspectorCmd: "npx @modelcontextprotocol/inspector",
+      profile: { diet: p.diet, allergens: p.allergens, city: p.city, budget: p.budget },
+    });
+  } catch (err) {
+    return handleError(res, err);
   }
 });
 

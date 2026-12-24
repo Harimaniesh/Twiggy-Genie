@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-24T04:56:04.760Z",
+  "timestamp": "2026-12-24T12:34:31.881Z",
   "engine": "genie-deterministic-mcp",
   "liveMode": false,
   "intentsTotal": 40,
@@ -7,7 +7,7 @@
   "taskSuccessRate": "100.0%",
   "constraintViolations": 0,
   "avgToolCalls": 6.38,
-  "avgLatencyMs": 30.88,
+  "avgLatencyMs": 26.65,
   "totalEstimatedCostUsd": 0,
   "adversarialTotal": 20,
   "adversarialPassed": 20,

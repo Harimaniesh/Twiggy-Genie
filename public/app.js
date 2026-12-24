@@ -113,6 +113,8 @@ const state = {
   ticketForm: { orderId: "", category: "Compliment / Feedback", rating: 5, message: "" },
   security: { stats: { total: 0, byKind: {} }, events: [] },
   evalSummary: null,
+  analytics: null,
+  mcpConfigPreview: null,
   safeSwaps: {},
   learning: {
     spiceScore: 2.5, spiceSamples: 0, spiceLabel: "Learning...", budgetEma: 0, etaPref: 0,
@@ -374,7 +376,7 @@ async function loadRestaurants() {
 }
 
 async function refreshAllStatus() {
-  const [cart, ordersData, notifData, ticketData, secData, learnData, evalData] = await Promise.all([
+  const [cart, ordersData, notifData, ticketData, secData, learnData, evalData, analyticsData] = await Promise.all([
     api("/api/cart"),
     api("/api/orders"),
     api("/api/notifications"),
@@ -382,6 +384,7 @@ async function refreshAllStatus() {
     api("/api/security/events"),
     api("/api/learning"),
     api("/api/eval/summary").catch(() => null),
+    api("/api/analytics").catch(() => null),
   ]);
   state.cart = cart;
   state.orders = ordersData.orders || [];
@@ -392,6 +395,29 @@ async function refreshAllStatus() {
   state.learning = learnData.learned || state.learning;
   state.llm = learnData.llm || state.llm;
   if (evalData) state.evalSummary = evalData;
+  if (analyticsData) state.analytics = analyticsData;
+}
+
+async function reorderOrder(orderId) {
+  try {
+    const res = await api(`/api/orders/${encodeURIComponent(orderId)}/reorder`, { method: "POST" });
+    state.cart = res.cart;
+    const skipNote = res.skipped?.length ? ` (${res.skipped.length} unsafe/unavailable skipped)` : "";
+    toast(`Reordered ${res.added.length} safe item(s) from ${res.restaurantName}${skipNote}!`);
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function generateMcpConfig() {
+  try {
+    state.mcpConfigPreview = await api("/api/mcp/config", { method: "POST" });
+    toast("Generated fresh isolated MCP token & config!");
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+  }
 }
 
 async function loadSafeSwaps(dishId) {
@@ -1434,6 +1460,7 @@ function renderChatView() {
 
 // ---------------- Orders, Inbox (SMS/Email/WhatsApp), Support Token, AI Brain, Shield ----------------
 function renderOrdersView() {
+  const an = state.analytics;
   return h("div", { class: "page-scroll" }, [
     h("div", { class: "row-between" }, [
       h("div", {}, [
@@ -1442,11 +1469,29 @@ function renderOrdersView() {
       ]),
       h("button", { class: "btn btn-ghost btn-sm", onClick: () => { state.tab = "inbox"; render(); }, text: t("nav_inbox") }),
     ]),
+    an && an.totalOrders > 0 && h("div", { class: "rail-card", style: "margin-bottom:12px;" }, [
+      h("div", { class: "row-between" }, [
+        h("h3", { style: "margin:0;", text: "Your Dining Insights & Spend" }),
+        h("span", { class: "pill pill-green", text: `${an.trapsPrevented} safety traps blocked` }),
+      ]),
+      h("div", { class: "kpi-grid", style: "margin-top:8px;" }, [
+        h("div", { class: "kpi-card" }, [h("strong", { text: `₹${an.totalSpent}` }), h("span", { text: "Total Spent" })]),
+        h("div", { class: "kpi-card" }, [h("strong", { text: `₹${an.avgOrderValue}` }), h("span", { text: "Avg Order" })]),
+        h("div", { class: "kpi-card" }, [h("strong", { text: String(an.totalItemsOrdered) }), h("span", { text: "Dishes Ordered" })]),
+        h("div", { class: "kpi-card" }, [h("strong", { text: `${an.avgSpiceLevel}/5` }), h("span", { text: "Avg Spice" })]),
+      ]),
+      an.topCuisines?.length > 0 && h("div", { class: "chip-group mt-8" }, an.topCuisines.map((c) =>
+        h("span", { class: "pill pill-blue", text: `${c.cuisine}: ${c.orders}x (₹${c.spent})` })
+      )),
+    ]),
     state.orders.length === 0
       ? h("div", { class: "card-surface empty-state", text: t("orders_empty") })
       : state.orders.map((order) =>
           h("div", { style: "display:flex;flex-direction:column;gap:4px;" }, [
             renderOrderCard(order),
+            h("div", { class: "row-gap", style: "justify-content:flex-end;margin:-2px 0 4px;" }, [
+              h("button", { class: "btn btn-ghost btn-sm", onClick: () => reorderOrder(order.orderId), text: "↻ Reorder Safely" }),
+            ]),
             renderOrderLiveExtras({ state, t, api, toast, render }, order),
           ])
         ),
@@ -1669,6 +1714,36 @@ function renderShieldView() {
         h("div", { class: "kpi-card" }, [h("strong", { text: `${evs.avgLatencyMs} ms` }), h("span", { text: "Avg Latency" })]),
       ]),
       h("div", { class: "muted", style: "font-size:0.78rem;margin-top:8px;", text: `Engine: ${evs.engine} • Cost: $${Number(evs.totalEstimatedCostUsd || 0).toFixed(2)} • Updated ${new Date(evs.timestamp).toLocaleString()}` }),
+    ]),
+    h("div", { class: "rail-card", style: "margin-bottom:14px;" }, [
+      h("div", { class: "row-between" }, [
+        h("div", {}, [
+          h("h3", { style: "margin:0;", text: "Connect External AI Assistants (MCP)" }),
+          h("div", { class: "muted", style: "font-size:0.8rem;", text: "Generate a fresh isolated Bearer token for Cursor, Claude Desktop, or MCP Inspector." }),
+        ]),
+        h("button", { class: "btn btn-brand btn-sm", onClick: generateMcpConfig, text: state.mcpConfigPreview ? "Regenerate Token" : "Generate MCP Config" }),
+      ]),
+      state.mcpConfigPreview && h("div", { class: "mt-12", style: "display:flex;flex-direction:column;gap:8px;" }, [
+        h("div", { class: "row-between" }, [
+          h("span", { class: "pill pill-green", text: `Endpoint: ${state.mcpConfigPreview.mcpUrl}` }),
+          h("button", {
+            class: "btn btn-ghost btn-sm",
+            text: "Copy mcp.json",
+            onClick: async () => {
+              try {
+                await navigator.clipboard.writeText(JSON.stringify(state.mcpConfigPreview.cursorConfig, null, 2));
+                toast("Copied Cursor / Claude mcp.json!");
+              } catch { toast("Select and copy the config manually.", "warn"); }
+            },
+          }),
+        ]),
+        h("pre", {
+          class: "mono",
+          style: "margin:0;padding:10px;border-radius:10px;background:#0f172a;color:#e2e8f0;font-size:0.74rem;overflow-x:auto;",
+          text: JSON.stringify(state.mcpConfigPreview.cursorConfig, null, 2),
+        }),
+        h("div", { class: "muted", style: "font-size:0.76rem;", text: `Inspector: ${state.mcpConfigPreview.inspectorCmd} (Streamable HTTP)` }),
+      ]),
     ]),
     (state.security.events || []).map((ev) =>
       h("div", { class: "event-row" }, [

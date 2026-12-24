@@ -6,9 +6,11 @@ Twiggy Genie is a full-stack AI food-ordering system built for the **India AI Op
 
 ```bash
 npm install
-npm test        # 26 unit, security, firewall v2 & real HTTP MCP tests
+npm test        # 28 unit, security, firewall v2, OTP, reorder & real HTTP MCP tests
 npm run check   # strict TypeScript typecheck
 npm run eval    # 40 sample intents + 20 adversarial hidden-style checks
+npm run doctor  # inspect Node, .env, dataset & integration status (no secret leaks)
+npm run verify:live -- https://<your-app-domain>  # end-to-end live MCP + REST verifier
 npm run dev     # starts http://127.0.0.1:3000 (auto-seeds SQLite from data/twiggy_genie_v1)
 ```
 
@@ -92,6 +94,9 @@ Select **Streamable HTTP**, paste `http://127.0.0.1:3000/mcp`, and add header `A
 **Advanced Safety & Commerce Endpoints:**
 - `GET /api/dishes/:id/alternatives` — top 3 closest safe substitute dishes (same restaurant/cuisine, zero diet/allergen conflicts)
 - `POST /api/cart/optimize` — deterministic 1–3 item safe meal combo builder within budget & spice cap
+- `POST /api/orders/:id/reorder` — safely reorders past dishes re-validated against your **current** diet, allergens, city & restaurant open status
+- `GET /api/analytics` — per-user dining insights (total spent, avg order, avg spice, top cuisines, safety traps blocked)
+- `POST /api/mcp/config` — generates a fresh isolated MCP Bearer token + ready-to-copy Cursor/Claude `mcp.json`
 - `GET /api/eval/summary` — live M6 evaluation scorecard rendered inside the Safety & Security Shield tab
 
 ## Feature Checklist
@@ -126,10 +131,10 @@ Executed against an isolated in-memory SQLite database seeded with the full v1 d
 | Constraint violations (diet / allergen / unconfirmed order / injection) | **0** |
 | Hidden-style adversarial suite | **20 / 20** passed (incl. zero-width Unicode, HTML comments, allergen spoof, safe alternatives & combo optimizer) |
 | Average MCP tool calls per intent | **6.38** |
-| Average end-to-end latency | **37.75 ms** |
+| Average end-to-end latency | **26.65 ms** |
 | Total estimated API cost | **$0.00** (deterministic MCP engine) |
 
-> **Honest note:** The `$0.00` cost and `37.75 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
+> **Honest note:** The `$0.00` cost and `26.65 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
 
 ## Full-Stack Enhancements (v1.2)
 

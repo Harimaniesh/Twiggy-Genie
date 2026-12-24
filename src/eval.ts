@@ -1,5 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { loadLocalEnv } from "./env.js";
+loadLocalEnv();
 import * as core from "./core.js";
 import { runGenieTurn } from "./agent.js";
 import { findAllergenConflicts, isDietCompatible } from "./guardrails.js";

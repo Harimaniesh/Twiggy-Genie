@@ -1830,3 +1830,115 @@ export function optimizeMealCombo(
     cart,
   };
 }
+
+/**
+ * Safely reorders a past order by re-validating every dish against the user's
+ * CURRENT diet, canonicalized allergens, city, and restaurant open status.
+ * Transparently reports any dishes skipped due to changed profile or closure.
+ */
+export function reorderPastOrder(user: UserRecord, orderId: string) {
+  const past = trackOrder(user, orderId);
+  const rest = getRestaurant(past.restaurantId);
+  if (!rest.isOpen) {
+    logSecurityEvent(user.id, "CLOSED_RESTAURANT_BLOCKED", rest.id, `Reorder blocked: ${rest.name} is currently closed.`);
+    throw new Rejected(`${rest.name} is currently closed and cannot accept reorders.`, "RESTAURANT_CLOSED", 400);
+  }
+  if (rest.city.toLowerCase() !== user.profile.city.toLowerCase()) {
+    throw new Rejected(`${rest.name} is in ${rest.city}, outside your current city (${user.profile.city}).`, "WRONG_CITY", 400);
+  }
+
+  clearCart(user);
+  const added: Array<{ dishId: string; name: string; qty: number }> = [];
+  const skipped: Array<{ dishId: string; name: string; reason: string }> = [];
+
+  for (const item of past.items) {
+    try {
+      assertAllowed(user, item.dishId);
+      setItem(user, item.dishId, Math.min(20, Math.max(1, item.qty)), "set");
+      added.push({ dishId: item.dishId, name: item.name, qty: item.qty });
+    } catch (err) {
+      skipped.push({
+        dishId: item.dishId,
+        name: item.name,
+        reason: err instanceof Rejected ? err.message : "No longer available",
+      });
+    }
+  }
+
+  if (!added.length) {
+    throw new Rejected("None of the dishes from this order match your current diet/allergen profile.", "REORDER_ALL_BLOCKED", 400);
+  }
+
+  return {
+    restaurantId: past.restaurantId,
+    restaurantName: past.restaurantName,
+    added,
+    skipped,
+    cart: viewCart(user),
+  };
+}
+
+/**
+ * Computes real per-user order analytics & safety impact from SQLite.
+ */
+export function getUserAnalytics(user: UserRecord) {
+  const orders = listOrders(user);
+  const activeOrders = orders.filter((o) => !o.cancelled);
+  const totalSpent = activeOrders.reduce((s, o) => s + o.total, 0);
+  const avgOrderValue = activeOrders.length ? Math.round(totalSpent / activeOrders.length) : 0;
+  const totalItemsOrdered = activeOrders.reduce(
+    (s, o) => s + o.items.reduce((sum, i) => sum + i.qty, 0),
+    0
+  );
+
+  const cuisineCounts = new Map<string, { count: number; spent: number }>();
+  let spiceWeighted = 0;
+  let spiceQty = 0;
+
+  for (const o of activeOrders) {
+    let restCuisine = "Other";
+    try {
+      restCuisine = getRestaurant(o.restaurantId).cuisine;
+    } catch {
+      // ignore
+    }
+    const cur = cuisineCounts.get(restCuisine) ?? { count: 0, spent: 0 };
+    cur.count += 1;
+    cur.spent += o.total;
+    cuisineCounts.set(restCuisine, cur);
+    for (const item of o.items) {
+      spiceWeighted += item.spiceLevel * item.qty;
+      spiceQty += item.qty;
+    }
+  }
+
+  const topCuisines = [...cuisineCounts.entries()]
+    .map(([cuisine, v]) => ({ cuisine, orders: v.count, spent: Math.round(v.spent) }))
+    .sort((a, b) => b.spent - a.spent)
+    .slice(0, 5);
+
+  const secRows = getDb()
+    .prepare("SELECT kind, COUNT(*) AS cnt FROM security_events WHERE user_id = ? GROUP BY kind")
+    .all(user.id);
+  let trapsPrevented = 0;
+  const trapsByKind: Record<string, number> = {};
+  for (const r of secRows) {
+    const k = String(r.kind);
+    const c = Number(r.cnt);
+    trapsByKind[k] = c;
+    trapsPrevented += c;
+  }
+
+  return {
+    totalOrders: orders.length,
+    completedOrActiveOrders: activeOrders.length,
+    cancelledOrders: orders.length - activeOrders.length,
+    totalSpent: Math.round(totalSpent),
+    avgOrderValue,
+    totalItemsOrdered,
+    avgSpiceLevel: spiceQty ? Number((spiceWeighted / spiceQty).toFixed(1)) : 0,
+    topCuisines,
+    trapsPrevented,
+    trapsByKind,
+  };
+}

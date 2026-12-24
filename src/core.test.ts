@@ -878,3 +878,27 @@ test("sendLoginOtpEmail delivers via Resend when configured, handles failure cle
     else process.env.SENDGRID_API_KEY = prevSendGrid;
   }
 });
+
+test("reorderPastOrder re-validates changed diet/allergens and getUserAnalytics summarizes spend", () => {
+  const u = mkUser({ diet: "veg", allergens: [], city: "Bengaluru", budget: 600 });
+  core.setItem(u, "D0001", 2); // Mysore Masala Dosa (veg, NOT jain)
+  const p = core.previewOrder(u);
+  const o = core.placeOrder(u, p.confirmationId);
+
+  // Analytics captures spend, items, and cuisine
+  const an = core.getUserAnalytics(u);
+  assert.equal(an.totalOrders, 1);
+  assert.equal(an.totalSpent, o.total);
+  assert.equal(an.totalItemsOrdered, 2);
+  assert.ok(an.topCuisines.length >= 1);
+
+  // Reordering with same profile succeeds
+  const ro = core.reorderPastOrder(u, o.orderId);
+  assert.equal(ro.added.length, 1);
+  assert.equal(ro.skipped.length, 0);
+  assert.equal(ro.cart.total, o.total);
+
+  // Switch user to Jain -> D0001 is now unsafe and reorder MUST block it!
+  const jainUser = core.updateProfile(u.id, { diet: "jain" });
+  assert.throws(() => core.reorderPastOrder(jainUser, o.orderId), core.Rejected);
+});

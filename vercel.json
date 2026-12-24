@@ -6,7 +6,7 @@
   ],
   "functions": {
     "api/index.ts": {
-      "includeFiles": "{data/twiggy_genie_v1/*.json,eval-results.json}",
+      "includeFiles": "data/twiggy_genie_v1/**",
       "maxDuration": 30
     }
   }
