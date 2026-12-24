@@ -1,5 +1,28 @@
 export type Diet = "veg" | "jain" | "eggetarian" | "nonveg";
 export type VegType = "veg" | "egg" | "nonveg";
+export type UserRole = "customer" | "delivery_agent" | "admin";
+export type AppLanguage = "en" | "ta" | "hi";
+export type LocationSelectionMethod = "GPS" | "Manual" | "Search";
+export type AddressLabel = "Home" | "Office" | "Other";
+
+export interface OrderDeliveryLocation {
+  orderId?: string;
+  customerId?: string;
+  fullAddress: string;
+  houseNo: string;
+  street: string;
+  area: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  landmark: string;
+  lat: number;
+  lng: number;
+  accuracyM?: number | null;
+  selectionMethod: LocationSelectionMethod;
+  confirmed: boolean;
+  createdAt?: number;
+}
 export type OrderStatus =
   | "PLACED"
   | "ACCEPTED"
@@ -18,16 +41,84 @@ export interface Profile {
   lng: number;
   phone?: string;
   notifyChannels?: Array<"sms" | "email" | "whatsapp">;
+  language?: AppLanguage;
 }
 
 export interface UserRecord {
   id: string;
   email: string;
   name: string;
+  role: UserRole;
   passwordHash: string;
   passwordSalt: string;
   isEval: boolean;
   profile: Profile;
+  createdAt: number;
+}
+
+export interface SavedAddress {
+  id: string;
+  userId: string;
+  label: AddressLabel;
+  recipientName: string;
+  phone: string;
+  houseNo: string;
+  street: string;
+  landmark: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  lat: number;
+  lng: number;
+  isDefault: boolean;
+  formatted: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DeliveryAgent {
+  id: string;
+  userId: string | null;
+  name: string;
+  phone: string;
+  maskedPhone: string;
+  vehicleNo: string;
+  city: string;
+  rating: number;
+  active: boolean;
+  currentLat: number;
+  currentLng: number;
+}
+
+export interface LocationPoint {
+  id: string;
+  orderId: string;
+  agentId: string | null;
+  lat: number;
+  lng: number;
+  etaMin: number;
+  recordedAt: number;
+}
+
+export interface OrderMessage {
+  id: string;
+  orderId: string;
+  senderId: string;
+  senderRole: UserRole;
+  senderName: string;
+  body: string;
+  status: "SENT" | "DELIVERED" | "READ";
+  createdAt: number;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorId: string | null;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
   createdAt: number;
 }
 
@@ -119,8 +210,46 @@ export interface OrderRecord {
   deliveryOtpVerified?: boolean;
   deliveryOtpRequired?: boolean;
   deliveryOtpPreviewHint?: string;
+  agentId?: string | null;
+  agent?: {
+    id: string;
+    name: string;
+    phone: string;
+    maskedPhone: string;
+    vehicleNo: string;
+    rating: number;
+    currentLat: number;
+    currentLng: number;
+  } | null;
+  restLat?: number;
+  restLng?: number;
+  destLat?: number;
+  destLng?: number;
+  agentLat?: number | null;
+  agentLng?: number | null;
+  hasLiveAgentGps?: boolean;
+  trackingActive?: boolean;
+  deliveryLocation?: OrderDeliveryLocation | null;
+  detailedStatus?: string;
+  detailedStageIndex?: number;
+  detailedTimeline?: Array<{ code: string; label: string; reached: boolean }>;
+  lastAgentAccuracyM?: number | null;
+  lastAgentUpdatedAt?: number | null;
+  refundStatus?: string;
   timeline: Array<{ status: OrderStatus; label: string; reached: boolean; at: string | null }>;
 }
+
+export const DELIVERY_STAGES_9: Array<{ code: string; label: string }> = [
+  { code: "ORDER_PLACED", label: "Order Placed" },
+  { code: "ORDER_CONFIRMED", label: "Order Confirmed" },
+  { code: "PREPARING_ORDER", label: "Preparing Order" },
+  { code: "READY_FOR_PICKUP", label: "Ready for Pickup" },
+  { code: "AGENT_ASSIGNED", label: "Delivery Agent Assigned" },
+  { code: "PICKED_UP", label: "Picked Up" },
+  { code: "ON_THE_WAY", label: "On the Way" },
+  { code: "NEAR_YOUR_LOCATION", label: "Near Your Location" },
+  { code: "DELIVERED", label: "Delivered" },
+];
 
 export interface SecurityEvent {
   id: string;

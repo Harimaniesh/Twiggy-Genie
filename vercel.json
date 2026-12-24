@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/mcp", "destination": "/api/index" }
+  ],
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "{data/twiggy_genie_v1/*.json,eval-results.json}",
+      "maxDuration": 30
+    }
+  }
+}

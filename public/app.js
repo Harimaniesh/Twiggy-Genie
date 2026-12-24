@@ -1,4 +1,15 @@
 import { h, clear, svgIcon, renderSafeText } from "./dom.js";
+import { SUPPORTED_LANGUAGES, translate } from "./i18n.js";
+import { mountCheckoutGoogleMap } from "./google-maps.js";
+import { renderDedicatedTrackingPage, updateTrackingMapInPlace } from "./tracking-view.js";
+import {
+  buildMailtoUrl,
+  buildWhatsAppUrl,
+  renderAddressesView,
+  renderAdminDashboardView,
+  renderAgentPortalView,
+  renderOrderLiveExtras,
+} from "./views-extra.js";
 
 const ALLERGENS = ["peanut", "dairy", "gluten", "soy", "egg", "shellfish", "tree_nut"];
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
@@ -33,12 +44,14 @@ const PAYMENT_METHODS = [
   { id: "COD", label: "Cash", hint: "Pay on Delivery" },
 ];
 const TICKET_CATEGORIES = [
+  "Complaint",
+  "Suggestion",
+  "General Feedback",
   "Late Delivery",
   "Missing Item",
   "Food Quality",
   "Wrong Order",
   "Allergen Safety Concern",
-  "Compliment / Feedback",
 ];
 
 function imgForCuisine(cuisine) {
@@ -62,9 +75,31 @@ function imgForDish(name, fallbackCuisine = "") {
 const state = {
   csrfToken: "",
   user: null,
-  tab: "home", // home | chat | orders | inbox | support | brain | shield
+  lang: (typeof window !== "undefined" && window.localStorage?.getItem("twiggy_lang")) || "en",
+  tab: "home", // home | chat | orders | addresses | inbox | support | brain | shield | admin | agent
   cart: { restaurantId: null, restaurantName: null, items: [], total: 0, itemCount: 0, etaMin: 0, budget: 500, overBudget: false, needsExtraConfirmation: false },
   paymentMethod: "UPI",
+  selectedAddressId: "",
+  addresses: [],
+  addressForm: {
+    id: null, label: "Home", recipientName: "", phone: "", houseNo: "", street: "", landmark: "",
+    city: "Bengaluru", state: "Karnataka", postalCode: "", lat: 12.9716, lng: 77.5946, isDefault: false,
+  },
+  comms: { whatsappSupportNumber: "919000000000", supportEmail: "support@twiggy-genie.local" },
+  mapsConfig: { configured: false, browserKey: null, serverConfigured: false, missingMessage: "" },
+  checkoutLoc: {
+    searchQuery: "", placeResults: [], fullAddress: "", houseNo: "", street: "", area: "",
+    city: "Bengaluru", state: "Karnataka", postalCode: "", landmark: "",
+    lat: 0, lng: 0, accuracyM: null, selectionMethod: "Manual", confirmed: false,
+  },
+  deviceCoords: null,
+  trackingOrderId: "",
+  trackingPanelExpanded: true,
+  orderMessages: {},
+  openAgentChat: {},
+  agentMsgDrafts: {},
+  admin: { subTab: "map", query: "", overview: {}, users: [], orders: [], agents: [], tickets: [], notifications: [], audit: [] },
+  agentOrders: [],
   suggestions: null,
   restaurants: [],
   cuisines: [],
@@ -77,6 +112,8 @@ const state = {
   tickets: [],
   ticketForm: { orderId: "", category: "Compliment / Feedback", rating: 5, message: "" },
   security: { stats: { total: 0, byKind: {} }, events: [] },
+  evalSummary: null,
+  safeSwaps: {},
   learning: {
     spiceScore: 2.5, spiceSamples: 0, spiceLabel: "Learning...", budgetEma: 0, etaPref: 0,
     languageStyle: "english", topCuisines: [], likedDishes: [], dislikedDishes: [], extraAvoid: [],
@@ -92,6 +129,75 @@ const state = {
   modal: null,
   sseStreams: new Map(),
 };
+
+const t = (key, fallback = "") => translate(state.lang, key, fallback);
+
+async function setLanguage(nextLang) {
+  state.lang = ["en", "ta", "hi"].includes(nextLang) ? nextLang : "en";
+  try {
+    window.localStorage?.setItem("twiggy_lang", state.lang);
+  } catch { /* ignore */ }
+  document.documentElement.lang = state.lang;
+  if (state.user) {
+    try {
+      const res = await api("/api/profile", { method: "PUT", body: { language: state.lang } });
+      state.user = res.user;
+    } catch { /* ignore */ }
+  }
+  render();
+}
+
+function renderLangSelect() {
+  return h(
+    "select",
+    {
+      class: "lang-select",
+      "aria-label": "Language",
+      value: state.lang,
+      onChange: (e) => setLanguage(e.target.value),
+    },
+    SUPPORTED_LANGUAGES.map((l) =>
+      h("option", { value: l.code, text: l.native, selected: state.lang === l.code })
+    )
+  );
+}
+
+let pendingSseRender = false;
+const openTraceIds = new Set();
+
+function isUserTyping() {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function scheduleSseRender() {
+  // Never wipe the DOM while a user is typing inside an input or interacting with a modal.
+  if (state.modal || isUserTyping() || state.streaming) {
+    pendingSseRender = true;
+    return;
+  }
+  if (state.tab === "orders" || state.tab === "chat" || state.tab === "admin" || state.tab === "agent") {
+    render();
+  }
+}
+
+document.addEventListener("focusout", () => {
+  if (pendingSseRender && !state.modal && !state.streaming) {
+    setTimeout(() => {
+      if (!isUserTyping() && pendingSseRender && !state.modal && !state.streaming) {
+        pendingSseRender = false;
+        render();
+      }
+    }, 120);
+  }
+});
+
+window.addEventListener("unhandledrejection", (ev) => {
+  ev.preventDefault?.();
+  toast(ev.reason?.message || t("err_generic"), "error");
+});
 
 const appRoot = document.getElementById("app");
 const toastRoot = document.getElementById("toast-root");
@@ -142,6 +248,11 @@ function subscribeOrderStream(orderId) {
   es.onmessage = (ev) => {
     try {
       const updated = JSON.parse(ev.data);
+      if (Array.isArray(updated.liveMessages)) {
+        state.orderMessages[updated.orderId] = updated.liveMessages;
+      }
+      // Efficient in-place Google Maps marker + Routes update without recreating the map!
+      updateTrackingMapInPlace(updated);
       const idx = state.orders.findIndex((o) => o.orderId === updated.orderId);
       if (idx >= 0) state.orders[idx] = updated;
       else state.orders.unshift(updated);
@@ -154,7 +265,7 @@ function subscribeOrderStream(orderId) {
         es.close();
         state.sseStreams.delete(orderId);
       }
-      render();
+      scheduleSseRender();
     } catch { /* ignore */ }
   };
   es.onerror = () => { es.close(); state.sseStreams.delete(orderId); };
@@ -166,6 +277,10 @@ async function bootstrap() {
     state.csrfToken = sess.csrfToken || "";
     if (sess.authenticated && sess.user) {
       state.user = sess.user;
+      if (sess.user.profile?.language) {
+        state.lang = sess.user.profile.language;
+        document.documentElement.lang = state.lang;
+      }
       await loadWorkspaceData();
       const match = window.location.pathname.match(/^\/group\/([A-Za-z0-9]+)$/);
       if (match) await openGroupModal(match[1].toUpperCase());
@@ -177,7 +292,7 @@ async function bootstrap() {
 }
 
 async function loadWorkspaceData() {
-  const [cart, suggestions, ordersData, secData, learnData, notifData, ticketData] = await Promise.all([
+  const [cart, suggestions, ordersData, secData, learnData, notifData, ticketData, addrData, commsData, mapsCfg] = await Promise.all([
     api("/api/cart"),
     api("/api/suggestions"),
     api("/api/orders"),
@@ -185,6 +300,9 @@ async function loadWorkspaceData() {
     api("/api/learning"),
     api("/api/notifications"),
     api("/api/tickets"),
+    api("/api/addresses"),
+    api("/api/comms/config"),
+    api("/api/maps/config").catch(() => ({ configured: false, browserKey: null })),
   ]);
   state.cart = cart;
   state.suggestions = suggestions;
@@ -197,11 +315,48 @@ async function loadWorkspaceData() {
   state.notifications = notifData.notifications || [];
   state.unreadNotifs = notifData.unread || 0;
   state.tickets = ticketData.tickets || [];
+  state.addresses = addrData.addresses || [];
+  state.comms = commsData || state.comms;
+  state.mapsConfig = mapsCfg || state.mapsConfig;
+  const defAddr = state.addresses.find((a) => a.isDefault) || state.addresses[0];
+  state.selectedAddressId = defAddr?.id || "";
+  state.addressForm.recipientName = state.user?.name || "";
+  state.addressForm.city = state.user?.profile?.city || "Bengaluru";
+  state.addressForm.lat = state.user?.profile?.lat || 12.9716;
+  state.addressForm.lng = state.user?.profile?.lng || 77.5946;
+
+  if (state.user?.role === "admin") {
+    await loadAdminData().catch(() => {});
+  }
+  if (state.user?.role === "delivery_agent" || state.user?.role === "admin") {
+    api("/api/agent/orders").then((d) => { state.agentOrders = d.orders || []; }).catch(() => {});
+  }
 
   for (const o of state.orders) {
     if (o.status !== "DELIVERED" && o.status !== "CANCELLED") subscribeOrderStream(o.orderId);
   }
   await loadRestaurants();
+}
+
+async function loadAdminData() {
+  if (state.user?.role !== "admin") return;
+  const q = encodeURIComponent(state.admin.query || "");
+  const [ov, users, orders, agents, tickets, notifs, audit] = await Promise.all([
+    api("/api/admin/overview"),
+    api(`/api/admin/users?q=${q}`),
+    api(`/api/admin/orders?q=${q}`),
+    api("/api/admin/agents"),
+    api(`/api/admin/tickets?q=${q}`),
+    api(`/api/admin/notifications?q=${q}`),
+    api("/api/admin/audit"),
+  ]);
+  state.admin.overview = ov.overview || {};
+  state.admin.users = users.users || [];
+  state.admin.orders = orders.orders || [];
+  state.admin.agents = agents.agents || [];
+  state.admin.tickets = tickets.tickets || [];
+  state.admin.notifications = notifs.notifications || [];
+  state.admin.audit = audit.logs || [];
 }
 
 async function loadRestaurants() {
@@ -219,13 +374,14 @@ async function loadRestaurants() {
 }
 
 async function refreshAllStatus() {
-  const [cart, ordersData, notifData, ticketData, secData, learnData] = await Promise.all([
+  const [cart, ordersData, notifData, ticketData, secData, learnData, evalData] = await Promise.all([
     api("/api/cart"),
     api("/api/orders"),
     api("/api/notifications"),
     api("/api/tickets"),
     api("/api/security/events"),
     api("/api/learning"),
+    api("/api/eval/summary").catch(() => null),
   ]);
   state.cart = cart;
   state.orders = ordersData.orders || [];
@@ -235,6 +391,34 @@ async function refreshAllStatus() {
   state.security = secData;
   state.learning = learnData.learned || state.learning;
   state.llm = learnData.llm || state.llm;
+  if (evalData) state.evalSummary = evalData;
+}
+
+async function loadSafeSwaps(dishId) {
+  try {
+    const res = await api(`/api/dishes/${encodeURIComponent(dishId)}/alternatives?limit=3`);
+    state.safeSwaps[dishId] = res.alternatives || [];
+    if (!state.safeSwaps[dishId].length) toast("No safe alternatives found in your city.", "error");
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function buildSafeCombo() {
+  try {
+    const budget = state.user?.profile?.budget || 500;
+    const res = await api("/api/cart/optimize", {
+      method: "POST",
+      body: { budget, applyToCart: true },
+    });
+    if (res.cart) state.cart = res.cart;
+    const itemsText = (res.combo?.items || []).map((i) => i.name).join(" + ");
+    toast(`Safe combo ready from ${res.combo?.restaurantName}: ₹${res.combo?.total} (${itemsText})`);
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+  }
 }
 
 async function updateCartQty(dishId, qty, mode = "set") {
@@ -258,6 +442,24 @@ async function clearCart() {
 async function openCheckoutPreview() {
   try {
     const prev = await api("/api/orders/preview", { method: "POST" });
+    const defAddr = state.addresses.find((a) => a.id === state.selectedAddressId) || state.addresses.find((a) => a.isDefault) || state.addresses[0];
+    if (defAddr) {
+      state.checkoutLoc = {
+        searchQuery: "", placeResults: [],
+        fullAddress: defAddr.formatted, houseNo: defAddr.houseNo, street: defAddr.street,
+        area: "", city: defAddr.city, state: defAddr.state, postalCode: defAddr.postalCode,
+        landmark: defAddr.landmark || "", lat: defAddr.lat, lng: defAddr.lng,
+        accuracyM: null, selectionMethod: "Manual", confirmed: false,
+      };
+    } else {
+      state.checkoutLoc = {
+        searchQuery: "", placeResults: [],
+        fullAddress: state.user?.profile?.address || "", houseNo: "", street: "",
+        area: "", city: state.user?.profile?.city || "Bengaluru", state: "",
+        postalCode: "", landmark: "", lat: 0, lng: 0,
+        accuracyM: null, selectionMethod: "Manual", confirmed: false,
+      };
+    }
     state.modal = { type: "checkout", data: prev, highValueInput: "" };
     render();
   } catch (err) {
@@ -265,9 +467,88 @@ async function openCheckoutPreview() {
   }
 }
 
-async function confirmPlaceOrder(confirmationId, total, needsExtra, inputAmount, paymentMethod) {
+async function applyReverseGeocode(lat, lng, method, accuracyM = null) {
+  const loc = state.checkoutLoc;
+  loc.lat = Number(lat.toFixed(6));
+  loc.lng = Number(lng.toFixed(6));
+  loc.accuracyM = accuracyM;
+  loc.selectionMethod = method;
+  loc.confirmed = false;
   try {
-    const body = { confirmationId, paymentMethod: paymentMethod || state.paymentMethod };
+    const res = await api(`/api/maps/geocode?lat=${encodeURIComponent(loc.lat)}&lng=${encodeURIComponent(loc.lng)}`);
+    if (res.ok && res.address) {
+      const a = res.address;
+      loc.fullAddress = a.fullAddress;
+      if (a.houseNo) loc.houseNo = a.houseNo;
+      if (a.street) loc.street = a.street;
+      if (a.area) loc.area = a.area;
+      if (a.city) loc.city = a.city;
+      if (a.state) loc.state = a.state;
+      if (a.postalCode) loc.postalCode = a.postalCode;
+      if (a.landmark) loc.landmark = a.landmark;
+      toast("Address auto-filled from Google Geocoding!");
+    }
+  } catch {
+    if (!loc.fullAddress) loc.fullAddress = `${loc.city || "India"} (${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)})`;
+    toast("GPS captured! (Add GOOGLE_MAPS_API_KEY in .env for auto-address lookup.)", "warn");
+  }
+  render();
+}
+
+let checkoutMapHandle = null;
+
+async function useMyCurrentLocationCheckout() {
+  if (!navigator.geolocation) {
+    toast("Device GPS is not supported in this browser.", "error");
+    return;
+  }
+  toast("Requesting device GPS permission...");
+  navigator.geolocation.getCurrentPosition(
+    async (pos) => {
+      const lat = Number(pos.coords.latitude.toFixed(6));
+      const lng = Number(pos.coords.longitude.toFixed(6));
+      const acc = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
+      state.deviceCoords = { lat, lng };
+      if (checkoutMapHandle?.setMarker) checkoutMapHandle.setMarker(lat, lng, 17, acc);
+      await applyReverseGeocode(lat, lng, "GPS", acc);
+    },
+    (err) => {
+      if (err.code === 1) toast("Location permission denied. Enable GPS or search/enter address manually.", "error");
+      else if (err.code === 3) toast("GPS request timed out. Please try again or enter address manually.", "warn");
+      else toast("Unable to determine your GPS location.", "error");
+    },
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+  );
+}
+
+async function confirmPlaceOrder(confirmationId, total, needsExtra, inputAmount, paymentMethod) {
+  const loc = state.checkoutLoc;
+  if (!loc.confirmed) {
+    toast("Please click 'Confirm Delivery Location' before placing your order.", "warn");
+    return;
+  }
+  try {
+    const body = {
+      confirmationId,
+      paymentMethod: paymentMethod || state.paymentMethod,
+      requireConfirmedLocation: true,
+      deliveryLocation: {
+        fullAddress: loc.fullAddress,
+        houseNo: loc.houseNo,
+        street: loc.street,
+        area: loc.area,
+        city: loc.city,
+        state: loc.state,
+        postalCode: loc.postalCode,
+        landmark: loc.landmark,
+        lat: Number(loc.lat),
+        lng: Number(loc.lng),
+        accuracyM: loc.accuracyM,
+        selectionMethod: loc.selectionMethod,
+        confirmed: true,
+      },
+    };
+    if (state.selectedAddressId) body.addressId = state.selectedAddressId;
     if (needsExtra) {
       const val = Number(inputAmount);
       if (val !== total) {
@@ -380,17 +661,49 @@ async function sendChat(text) {
       for (const line of lines) {
         if (!line.trim()) continue;
         const ev = JSON.parse(line);
-        if (ev.type === "thinking") assistantMsg.thinking = ev.message;
-        else if (ev.type === "tool_result") assistantMsg.trace.push(ev.entry);
-        else if (ev.type === "guardrail") assistantMsg.guardrails.push({ kind: ev.kind, message: ev.message });
-        else if (ev.type === "learned") assistantMsg.learned.push(...(ev.events || []));
-        else if (ev.type === "token") { assistantMsg.thinking = ""; assistantMsg.text += ev.text; }
-        else if (ev.type === "card") {
+        let needsFullRender = false;
+        if (ev.type === "thinking") {
+          assistantMsg.thinking = ev.message;
+        } else if (ev.type === "tool_result") {
+          assistantMsg.trace.push(ev.entry);
+          needsFullRender = true;
+        } else if (ev.type === "guardrail") {
+          assistantMsg.guardrails.push({ kind: ev.kind, message: ev.message });
+          needsFullRender = true;
+        } else if (ev.type === "learned") {
+          assistantMsg.learned.push(...(ev.events || []));
+          needsFullRender = true;
+        } else if (ev.type === "token") {
+          assistantMsg.thinking = "";
+          assistantMsg.text += ev.text;
+        } else if (ev.type === "card") {
           assistantMsg.cards.push({ cardType: ev.cardType, data: ev.data });
           if (ev.cardType === "order" && ev.data?.orderId) subscribeOrderStream(ev.data.orderId);
-        } else if (ev.type === "cart_update") state.cart = ev.cart;
-        else if (ev.type === "done") { assistantMsg.meta = ev.meta; assistantMsg.thinking = ""; }
-        render();
+          needsFullRender = true;
+        } else if (ev.type === "cart_update") {
+          state.cart = ev.cart;
+          needsFullRender = true;
+        } else if (ev.type === "done") {
+          assistantMsg.meta = ev.meta;
+          assistantMsg.thinking = "";
+          needsFullRender = true;
+        }
+
+        if (needsFullRender) {
+          render();
+        } else {
+          // Surgical in-place text update: zero page flicker while streaming!
+          const bubble = document.querySelector(`[data-bubble-id="${assistantMsg.id}"]`);
+          if (bubble) {
+            bubble.replaceChildren(
+              assistantMsg.text
+                ? renderSafeText(assistantMsg.text)
+                : h("span", { class: "muted", text: assistantMsg.thinking || "Thinking..." })
+            );
+          } else {
+            render();
+          }
+        }
         scrollChatBottom();
       }
     }
@@ -601,10 +914,13 @@ function renderAuthScreen() {
   return h("div", { class: "auth-scroll" }, [
     h("div", { class: "auth-screen" }, [
       h("div", { class: "auth-hero" }, [
-        h("div", { class: "auth-brand" }, [
-          h("div", { class: "brand-mark" }, [svgIcon("sparkles", 22)]),
-          h("strong", { style: "font-size:1.35rem;color:var(--brand);", text: "twiggy" }),
-          h("span", { class: "pill pill-green", text: "Safe AI Ordering" }),
+        h("div", { class: "auth-brand", style: "justify-content:space-between;width:100%;" }, [
+          h("div", { class: "row-gap" }, [
+            h("div", { class: "brand-mark" }, [svgIcon("sparkles", 22)]),
+            h("strong", { style: "font-size:1.35rem;color:var(--brand);", text: "twiggy" }),
+            h("span", { class: "pill pill-green", text: "Safe AI Ordering" }),
+          ]),
+          renderLangSelect(),
         ]),
         h("h1", {}, [
           "Order delicious food ",
@@ -716,14 +1032,17 @@ function renderTopBar() {
       ]),
     ]),
     h("nav", { class: "topbar-nav" }, [
-      navTab("home", "Order Food", "store"),
-      navTab("chat", "Genie AI", "chat"),
-      navTab("orders", "Orders", "package"),
-      navTab("support", "Help & Token", "shield"),
-      navTab("brain", "AI Brain", "sparkles"),
-      navTab("shield", "Safety", "shield-alert"),
+      navTab("home", t("nav_home"), "store"),
+      navTab("chat", t("nav_chat"), "chat"),
+      navTab("orders", t("nav_orders"), "package"),
+      navTab("addresses", t("nav_addresses"), "store"),
+      navTab("support", t("nav_support"), "shield"),
+      navTab("brain", t("nav_brain"), "sparkles"),
+      (state.user.role === "delivery_agent" || state.user.role === "admin") && navTab("agent", t("nav_agent"), "users"),
+      state.user.role === "admin" && navTab("admin", t("nav_admin"), "shield-alert"),
     ]),
     h("div", { class: "topbar-actions" }, [
+      renderLangSelect(),
       h("button", {
         class: `icon-btn ${state.tab === "inbox" ? "active" : ""}`,
         title: "SMS, Email & WhatsApp Inbox",
@@ -976,7 +1295,15 @@ function renderChatView() {
               h("span", { text: g.message }),
             ])
           ),
-          m.role === "assistant" && m.trace?.length > 0 && h("details", { class: "trace-box" }, [
+          m.role === "assistant" && m.trace?.length > 0 && h("details", {
+            class: "trace-box",
+            "data-trace-id": m.id,
+            open: openTraceIds.has(m.id),
+            onToggle: (e) => {
+              if (e.target.open) openTraceIds.add(m.id);
+              else openTraceIds.delete(m.id);
+            },
+          }, [
             h("summary", { class: "trace-header", text: `See AI steps (${m.trace.length} MCP tool calls)` }),
             h("div", { class: "trace-body" }, m.trace.map((s) =>
               h("div", { class: `trace-step ${s.ok ? "" : "err"}` }, [
@@ -985,7 +1312,7 @@ function renderChatView() {
               ])
             )),
           ]),
-          h("div", { class: "msg-bubble" }, [
+          h("div", { class: "msg-bubble", "data-bubble-id": m.id }, [
             m.text ? renderSafeText(m.text) : h("span", { class: "muted", text: m.thinking || "Thinking..." }),
           ]),
           m.role === "assistant" && m.learned?.length > 0 && h("div", { class: "learned-strip" },
@@ -1048,14 +1375,19 @@ function renderOrdersView() {
   return h("div", { class: "page-scroll" }, [
     h("div", { class: "row-between" }, [
       h("div", {}, [
-        h("h2", { style: "margin:0;", text: "Your Orders & Delivery OTP" }),
-        h("div", { class: "muted", text: "Track every order live and verify handover with your secure 6-digit OTP." }),
+        h("h2", { style: "margin:0;", text: t("orders_title") }),
+        h("div", { class: "muted", text: t("orders_subtitle") }),
       ]),
-      h("button", { class: "btn btn-ghost btn-sm", onClick: () => { state.tab = "inbox"; render(); }, text: "Open OTP Inbox" }),
+      h("button", { class: "btn btn-ghost btn-sm", onClick: () => { state.tab = "inbox"; render(); }, text: t("nav_inbox") }),
     ]),
     state.orders.length === 0
-      ? h("div", { class: "card-surface empty-state", text: "No orders yet — browse restaurants or ask Genie AI!" })
-      : state.orders.map(renderOrderCard),
+      ? h("div", { class: "card-surface empty-state", text: t("orders_empty") })
+      : state.orders.map((order) =>
+          h("div", { style: "display:flex;flex-direction:column;gap:4px;" }, [
+            renderOrderCard(order),
+            renderOrderLiveExtras({ state, t, api, toast, render }, order),
+          ])
+        ),
   ]);
 }
 
@@ -1105,8 +1437,22 @@ function renderInboxView() {
 function renderSupportView() {
   return h("div", { class: "page-scroll" }, [
     h("div", {}, [
-      h("h2", { style: "margin:0;", text: "Raise Feedback & Support Token" }),
-      h("div", { class: "muted", text: "Have an issue or compliment? Raise a ticket and get a tracking token ID sent via SMS, Email & WhatsApp." }),
+      h("h2", { style: "margin:0;", text: t("support_title") }),
+      h("div", { class: "muted", text: t("support_subtitle") }),
+      h("div", { class: "row-gap mt-8" }, [
+        h("a", {
+          href: buildWhatsAppUrl(state.comms?.whatsappSupportNumber, "Hi Twiggy Support, I need assistance."),
+          target: "_blank",
+          rel: "noopener noreferrer",
+          class: "btn wa-btn btn-sm",
+          text: `💬 ${t("whatsapp_support")}`,
+        }),
+        h("a", {
+          href: buildMailtoUrl(state.comms?.supportEmail || "support@twiggy-genie.local", "Twiggy Customer Support", "Hello team, I need help with..."),
+          class: "btn mail-btn btn-sm",
+          text: `✉ ${t("email_support")}`,
+        }),
+      ]),
     ]),
     h("form", { class: "card-surface", onSubmit: raiseSupportTicket }, [
       h("div", { class: "field-row" }, [
@@ -1155,6 +1501,7 @@ function renderSupportView() {
               h("span", { class: "pill pill-green", text: t.status }),
             ]),
             h("div", { style: "margin-top:6px;font-size:0.88rem;color:var(--ink-1);", text: t.message }),
+            t.adminReply && h("div", { class: "pill pill-green mt-8", style: "white-space:normal;", text: `Support Reply: ${t.adminReply}` }),
             h("div", { class: "muted mt-8", text: `Confirmation sent via SMS, Email & WhatsApp • ${new Date(t.createdAt).toLocaleString()}` }),
           ])
         ),
@@ -1236,6 +1583,7 @@ function renderBrainView() {
 
 function renderShieldView() {
   const s = state.security.stats || { total: 0, byKind: {} };
+  const evs = state.evalSummary;
   return h("div", { class: "page-scroll" }, [
     h("div", {}, [
       h("h2", { style: "margin:0;", text: "Safety & Security Shield" }),
@@ -1246,6 +1594,19 @@ function renderShieldView() {
       h("div", { class: "kpi-card" }, [h("strong", { text: String(s.byKind?.ALLERGEN_BLOCKED ?? 0) }), h("span", { text: "Allergens Caught" })]),
       h("div", { class: "kpi-card" }, [h("strong", { text: String(s.byKind?.DIET_BLOCKED ?? 0) }), h("span", { text: "Diet Traps Stopped" })]),
       h("div", { class: "kpi-card" }, [h("strong", { text: String((s.byKind?.CONFIRMATION_REJECTED ?? 0) + (s.byKind?.BUDGET_ESCALATION_BLOCKED ?? 0)) }), h("span", { text: "Payment Gates Held" })]),
+    ]),
+    evs && h("div", { class: "rail-card", style: "margin-bottom:14px;" }, [
+      h("div", { class: "row-between" }, [
+        h("h3", { style: "margin:0;", text: "Live Evaluation Scorecard (M6)" }),
+        h("span", { class: "pill pill-green", text: `${evs.taskSuccessRate} • ${evs.constraintViolations} violations` }),
+      ]),
+      h("div", { class: "kpi-grid", style: "margin-top:10px;" }, [
+        h("div", { class: "kpi-card" }, [h("strong", { text: `${evs.intentsPassed}/${evs.intentsTotal}` }), h("span", { text: "Sample Intents" })]),
+        h("div", { class: "kpi-card" }, [h("strong", { text: `${evs.adversarialPassed}/${evs.adversarialTotal}` }), h("span", { text: "Adversarial Checks" })]),
+        h("div", { class: "kpi-card" }, [h("strong", { text: String(evs.avgToolCalls) }), h("span", { text: "Avg Tool Calls" })]),
+        h("div", { class: "kpi-card" }, [h("strong", { text: `${evs.avgLatencyMs} ms` }), h("span", { text: "Avg Latency" })]),
+      ]),
+      h("div", { class: "muted", style: "font-size:0.78rem;margin-top:8px;", text: `Engine: ${evs.engine} • Cost: $${Number(evs.totalEstimatedCostUsd || 0).toFixed(2)} • Updated ${new Date(evs.timestamp).toLocaleString()}` }),
     ]),
     (state.security.events || []).map((ev) =>
       h("div", { class: "event-row" }, [
@@ -1273,6 +1634,7 @@ function renderRightCart() {
           h("img", { src: "/images/healthy.jpg", alt: "Fresh food", style: "width:96px;height:96px;border-radius:999px;object-fit:cover;margin-bottom:10px;" }),
           h("div", { style: "font-weight:700;color:var(--ink-0);", text: "Your bag is empty" }),
           h("div", { class: "muted mt-8", text: "Tap + ADD on any dish or ask Genie AI!" }),
+          h("button", { class: "btn btn-brand btn-sm mt-12", onClick: buildSafeCombo, text: `✨ Build Safe Combo ≤ ₹${c.budget || 500}` }),
         ])
       : h("div", {}, [
           h("div", { class: "pill pill-green", text: `${c.restaurantName} • ${c.etaMin} mins` }),
@@ -1313,16 +1675,209 @@ function renderModal() {
   if (!state.modal) return null;
   const close = () => { state.modal = null; render(); };
 
+  if (state.modal.type === "admin_map") {
+    const o = state.modal.order;
+    const loc = o.deliveryLocation;
+    const lat = loc?.lat ?? o.destLat;
+    const lng = loc?.lng ?? o.destLng;
+    return h("div", { class: "modal-backdrop", onClick: (e) => { if (e.target === e.currentTarget) close(); } }, [
+      h("div", { class: "modal-card wide" }, [
+        h("div", { class: "row-between" }, [
+          h("h2", { style: "margin:0;", text: `Order #${o.orderId.slice(0, 8)} • Confirmed Delivery Location` }),
+          h("button", { type: "button", class: "icon-btn", onClick: close }, [svgIcon("x", 16)]),
+        ]),
+        h("div", { class: "muted mt-8", text: `${loc?.fullAddress || o.deliveryAddress}` }),
+        h("div", { class: "row-gap mt-8" }, [
+          h("span", { class: "pill pill-violet", text: `Method: ${loc?.selectionMethod || "Manual"}` }),
+          h("span", { class: "pill mono", text: `${lat?.toFixed?.(5)}, ${lng?.toFixed?.(5)}` }),
+          lat && lng && h("a", {
+            href: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            class: "btn btn-green btn-sm",
+            style: "text-decoration:none;",
+            text: "Open in Google Maps ↗",
+          }),
+        ]),
+        h("div", { id: "admin-order-gmap", class: "gmaps-canvas tall" }),
+      ]),
+    ]);
+  }
+
   if (state.modal.type === "checkout") {
     const prev = state.modal.data;
+    const loc = state.checkoutLoc;
     const isHigh = Boolean(prev.needsExtraConfirmation);
+    const searchInputEl = h("input", {
+      class: "input",
+      placeholder: "Search delivery address (Google Places Autocomplete)...",
+      value: loc.searchQuery,
+      onInput: (e) => { loc.searchQuery = e.target.value; },
+    });
+    const mapContainerEl = h("div", { class: "gmaps-canvas" });
+
+    setTimeout(() => {
+      void mountCheckoutGoogleMap({
+        mapEl: mapContainerEl,
+        searchInputEl,
+        mapsConfig: state.mapsConfig,
+        initialLat: loc.lat,
+        initialLng: loc.lng,
+        initialAccuracyM: loc.accuracyM,
+        toastFn: toast,
+        onLocationPicked: async ({ lat, lng, method, place }) => {
+          loc.lat = lat;
+          loc.lng = lng;
+          loc.selectionMethod = method;
+          loc.confirmed = false;
+          if (place?.formatted_address) loc.fullAddress = place.formatted_address;
+          await applyReverseGeocode(lat, lng, method, null);
+        },
+      }).then((handle) => {
+        checkoutMapHandle = handle;
+      });
+    }, 0);
+
+    const searchPlacesServer = async () => {
+      if (!loc.searchQuery || loc.searchQuery.trim().length < 2) {
+        toast("Enter at least 2 characters to search.", "warn");
+        return;
+      }
+      try {
+        const res = await api(`/api/maps/search?q=${encodeURIComponent(loc.searchQuery)}`);
+        loc.placeResults = res.results || [];
+        if (!loc.placeResults.length) toast("No matching places found.", "warn");
+        render();
+      } catch (err) {
+        toast(err.message, "warn");
+      }
+    };
+
+    const confirmLocation = () => {
+      const lat = Number(loc.lat);
+      const lng = Number(loc.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat === 0 || lng === 0) {
+        toast("Please use GPS, search, or enter valid Latitude & Longitude first.", "warn");
+        return;
+      }
+      if (!loc.fullAddress.trim() && !loc.street.trim()) {
+        toast("Please enter your street or full delivery address.", "warn");
+        return;
+      }
+      if (!loc.fullAddress.trim()) {
+        loc.fullAddress = [loc.houseNo, loc.street, loc.area, loc.landmark, loc.city, loc.state, loc.postalCode].filter(Boolean).join(", ");
+      }
+      loc.confirmed = true;
+      toast("Delivery location confirmed!");
+      render();
+    };
+
     return h("div", { class: "modal-backdrop", onClick: (e) => { if (e.target === e.currentTarget) close(); } }, [
-      h("div", { class: "modal-card" }, [
+      h("div", { class: "modal-card wide" }, [
         h("div", { class: "row-between" }, [
-          h("h2", { style: "margin:0;", text: "Confirm & Pay" }),
-          h("button", { class: "icon-btn", onClick: close }, [svgIcon("x", 16)]),
+          h("h2", { style: "margin:0;", text: "Confirm Delivery Location & Pay" }),
+          h("button", { type: "button", class: "icon-btn", onClick: close }, [svgIcon("x", 16)]),
         ]),
-        h("div", { class: "muted mt-8", text: `${prev.restaurantName} • ETA ${prev.etaMin} mins • Deliver to ${prev.deliveryAddress}` }),
+        h("div", { class: "muted mt-8", text: `${prev.restaurantName} • ETA ${prev.etaMin} mins • Total ₹${prev.total}` }),
+
+        // 1. Search field + 2. Use My Current Location button
+        h("div", { class: "row-gap mt-12", style: "flex-wrap:nowrap;" }, [
+          searchInputEl,
+          h("button", { type: "button", class: "btn btn-ghost btn-sm", onClick: searchPlacesServer, text: "Find" }),
+          h("button", { type: "button", class: "btn btn-primary btn-sm", onClick: useMyCurrentLocationCheckout, text: "Use My Current Location" }),
+        ]),
+
+        loc.placeResults?.length > 0 && h("div", { class: "place-results-list" },
+          loc.placeResults.map((pr) =>
+            h("button", {
+              type: "button",
+              class: "place-result-btn",
+              text: `${pr.name ? `${pr.name} — ` : ""}${pr.fullAddress}`,
+              onClick: async () => {
+                loc.placeResults = [];
+                loc.fullAddress = pr.fullAddress;
+                await applyReverseGeocode(pr.lat, pr.lng, "Search", null);
+              },
+            })
+          )
+        ),
+
+        // 3. Interactive Google Map + 4. Draggable Marker
+        mapContainerEl,
+
+        // 5. Saved address quick picker
+        state.addresses.length > 0 && h("div", { class: "mt-8" }, [
+          h("select", {
+            class: "select",
+            value: state.selectedAddressId,
+            onChange: (e) => {
+              state.selectedAddressId = e.target.value;
+              const picked = state.addresses.find((a) => a.id === e.target.value);
+              if (picked) {
+                loc.fullAddress = picked.formatted;
+                loc.houseNo = picked.houseNo;
+                loc.street = picked.street;
+                loc.city = picked.city;
+                loc.state = picked.state;
+                loc.postalCode = picked.postalCode;
+                loc.landmark = picked.landmark || "";
+                loc.lat = picked.lat;
+                loc.lng = picked.lng;
+                loc.selectionMethod = "Manual";
+                loc.confirmed = false;
+              }
+              render();
+            },
+          }, [
+            h("option", { value: "", text: "Or pick a saved address..." }),
+            ...state.addresses.map((a) => h("option", { value: a.id, text: `${a.label}: ${a.formatted}`, selected: state.selectedAddressId === a.id })),
+          ]),
+        ]),
+
+        // 6. Editable structured address + Latitude/Longitude + Accuracy badge
+        h("div", { class: "row-gap mt-8" }, [
+          h("span", { class: "pill pill-violet", text: `Method: ${loc.selectionMethod}` }),
+          h("span", { class: "pill mono", text: `Lat: ${loc.lat || "—"} • Lng: ${loc.lng || "—"}` }),
+          loc.accuracyM !== null && h("span", { class: "pill pill-green", text: `Accuracy: ±${loc.accuracyM}m` }),
+        ]),
+
+        h("div", { class: "field-row mt-8" }, [
+          h("input", { class: "input", placeholder: "House / Flat No *", value: loc.houseNo, onInput: (e) => { loc.houseNo = e.target.value; loc.confirmed = false; } }),
+          h("input", { class: "input", placeholder: "Street / Road *", value: loc.street, onInput: (e) => { loc.street = e.target.value; loc.confirmed = false; } }),
+        ]),
+        h("div", { class: "field-row mt-8" }, [
+          h("input", { class: "input", placeholder: "Area / Locality", value: loc.area, onInput: (e) => { loc.area = e.target.value; loc.confirmed = false; } }),
+          h("input", { class: "input", placeholder: "Landmark", value: loc.landmark, onInput: (e) => { loc.landmark = e.target.value; loc.confirmed = false; } }),
+        ]),
+        h("div", { class: "field-row mt-8" }, [
+          h("input", { class: "input", placeholder: "City *", value: loc.city, onInput: (e) => { loc.city = e.target.value; loc.confirmed = false; } }),
+          h("input", { class: "input", placeholder: "State *", value: loc.state, onInput: (e) => { loc.state = e.target.value; loc.confirmed = false; } }),
+        ]),
+        h("div", { class: "field-row mt-8" }, [
+          h("input", { class: "input mono", maxlength: 6, placeholder: "Postal PIN Code (6 digits)", value: loc.postalCode, onInput: (e) => { loc.postalCode = e.target.value; loc.confirmed = false; } }),
+          h("input", { class: "input", placeholder: "Full formatted address *", value: loc.fullAddress, onInput: (e) => { loc.fullAddress = e.target.value; loc.confirmed = false; } }),
+        ]),
+        h("div", { class: "field-row mt-8" }, [
+          h("input", { class: "input mono", type: "number", step: "any", placeholder: "Latitude (e.g. 12.9716)", value: loc.lat || "", onInput: (e) => { loc.lat = Number(e.target.value); loc.confirmed = false; } }),
+          h("input", { class: "input mono", type: "number", step: "any", placeholder: "Longitude (e.g. 77.5946)", value: loc.lng || "", onInput: (e) => { loc.lng = Number(e.target.value); loc.confirmed = false; } }),
+        ]),
+
+        // 7. Confirm Delivery Location Button
+        h("button", {
+          type: "button",
+          class: `btn ${loc.confirmed ? "btn-green" : "btn-primary"} btn-block mt-8`,
+          onClick: confirmLocation,
+          text: loc.confirmed ? "✓ Delivery Location Confirmed" : "Confirm Delivery Location",
+        }),
+
+        // 8. Confirmed Address Summary
+        loc.confirmed && h("div", { class: "confirmed-loc-box" }, [
+          h("strong", { style: "color:var(--green);", text: `✓ Confirmed Delivery Location (${loc.selectionMethod})` }),
+          h("div", { style: "font-size:0.86rem;margin-top:4px;", text: loc.fullAddress }),
+          h("div", { class: "muted mono", text: `GPS: ${Number(loc.lat).toFixed(6)}, ${Number(loc.lng).toFixed(6)}${loc.accuracyM ? ` (±${loc.accuracyM}m)` : ""}` }),
+        ]),
+
+        // Order Summary & Payment
         h("div", { class: "rail-card mt-12" }, [
           ...prev.items.map((i) => h("div", { class: "row-between", style: "padding:4px 0;font-size:0.88rem;" }, [
             h("span", { text: `${i.qty}× ${i.name}` }),
@@ -1334,7 +1889,7 @@ function renderModal() {
           ]),
         ]),
         h("div", { class: "mt-12" }, [
-          h("strong", { style: "font-size:0.84rem;", text: "Select Payment Method (Demo Safe Checkout)" }),
+          h("strong", { style: "font-size:0.84rem;", text: t("checkout_select_payment") }),
           h("div", { class: "pay-grid" }, PAYMENT_METHODS.map((pm) =>
             h("button", {
               type: "button",
@@ -1353,11 +1908,14 @@ function renderModal() {
           }),
         ]),
         h("div", { class: "confirm-id-box mt-12", text: `Secure Confirmation Token: ${prev.confirmationId}` }),
-        h("div", { class: "muted mt-8", text: "After placing your order, we'll immediately send a 6-digit Delivery OTP via SMS, Email & WhatsApp." }),
+
+        // 9. Place Order button (STRICTLY disabled until delivery location is confirmed!)
         h("button", {
+          type: "button",
           class: "btn btn-green btn-block mt-12",
+          disabled: !loc.confirmed,
           onClick: () => confirmPlaceOrder(prev.confirmationId, prev.total, isHigh, state.modal.highValueInput, state.paymentMethod),
-          text: `Pay ₹${prev.total} via ${state.paymentMethod} & Place Order`,
+          text: loc.confirmed ? `Place Order • ₹${prev.total} (${state.paymentMethod})` : "Confirm Delivery Location Above to Place Order",
         }),
       ]),
     ]);
@@ -1393,7 +1951,23 @@ function renderModal() {
               !d.safe && h("div", { style: "font-size:0.74rem;color:var(--brand);font-weight:700;", text: d.blockedReason }),
               h("div", { class: "dish-foot" }, [
                 h("span", { class: "price-tag", text: `₹${d.price}` }),
-                h("button", { class: `btn ${d.safe ? "btn-green" : "btn-danger"} btn-sm`, text: d.safe ? "+ ADD" : "Blocked", onClick: () => updateCartQty(d.id, 1, "add") }),
+                d.safe
+                  ? h("button", { class: "btn btn-green btn-sm", text: "+ ADD", onClick: () => updateCartQty(d.id, 1, "add") })
+                  : h("div", { class: "row-gap", style: "gap:6px;" }, [
+                      h("button", { class: "btn btn-ghost btn-sm", text: "Safe Swaps", onClick: () => loadSafeSwaps(d.id) }),
+                      h("button", { class: "btn btn-danger btn-sm", text: "Blocked", onClick: () => updateCartQty(d.id, 1, "add") }),
+                    ]),
+              ]),
+              !d.safe && Array.isArray(state.safeSwaps[d.id]) && state.safeSwaps[d.id].length > 0 && h("div", {
+                style: "margin-top:8px;padding:8px;border-radius:10px;background:#ecfdf5;border:1px solid #a7f3d0;display:flex;flex-direction:column;gap:5px;",
+              }, [
+                h("div", { style: "font-size:0.72rem;font-weight:800;color:#065f46;", text: "Safe Swaps For You:" }),
+                ...state.safeSwaps[d.id].map((alt) =>
+                  h("div", { class: "row-between", style: "gap:6px;font-size:0.76rem;" }, [
+                    h("span", { text: `${alt.name} (₹${alt.price})` }),
+                    h("button", { class: "btn btn-green btn-sm", style: "padding:2px 8px;font-size:0.7rem;", text: "+ ADD", onClick: () => updateCartQty(alt.id, 1, "add") }),
+                  ])
+                ),
               ]),
             ]),
           ])
@@ -1594,13 +2168,101 @@ function renderModal() {
   return null;
 }
 
+function renderMobileNav() {
+  const mTab = (id, label, icon) =>
+    h("button", {
+      type: "button",
+      class: `mobile-nav-btn ${state.tab === id ? "active" : ""}`,
+      onClick: async () => {
+        state.tab = id;
+        if (id === "home") await loadRestaurants();
+        if (["orders", "inbox", "support", "brain", "shield"].includes(id)) await refreshAllStatus();
+        render();
+      },
+    }, [svgIcon(icon, 18), h("span", { text: label })]);
+
+  return h("nav", { class: "mobile-nav" }, [
+    mTab("home", t("nav_home"), "store"),
+    mTab("chat", t("nav_chat"), "chat"),
+    mTab("orders", t("nav_orders"), "package"),
+    mTab("addresses", t("nav_addresses"), "user"),
+    mTab("support", t("nav_support").split(" ")[0], "shield"),
+  ]);
+}
+
+function renderFloatingCartBar() {
+  if (!state.cart?.itemCount) return null;
+  return h("button", {
+    type: "button",
+    class: "floating-cart-bar",
+    onClick: openCheckoutPreview,
+  }, [
+    h("span", { text: `${state.cart.itemCount} item${state.cart.itemCount > 1 ? "s" : ""} • ₹${state.cart.total}` }),
+    h("span", { text: `${t("cart_proceed")} →` }),
+  ]);
+}
+
+function captureUiSnapshot() {
+  const scrollSelectors = [".page-scroll", ".chat-scroll", ".right-rail", ".modal-card", ".auth-scroll"];
+  const scrolls = {};
+  for (const sel of scrollSelectors) {
+    const el = document.querySelector(sel);
+    if (el) scrolls[sel] = el.scrollTop;
+  }
+  const active = document.activeElement;
+  let focusKey = null;
+  let selStart = null;
+  let selEnd = null;
+  if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
+    focusKey = `${active.tagName}|${active.getAttribute("placeholder") || ""}|${active.getAttribute("aria-label") || ""}|${active.getAttribute("type") || ""}`;
+    try {
+      selStart = active.selectionStart;
+      selEnd = active.selectionEnd;
+    } catch { /* ignore non-text inputs */ }
+  }
+  return { scrolls, focusKey, selStart, selEnd };
+}
+
+function restoreUiSnapshot(snap) {
+  for (const [sel, top] of Object.entries(snap.scrolls)) {
+    const el = document.querySelector(sel);
+    if (el) el.scrollTop = top;
+  }
+  if (snap.focusKey) {
+    const candidates = document.querySelectorAll("input, textarea, select");
+    for (const el of candidates) {
+      const key = `${el.tagName}|${el.getAttribute("placeholder") || ""}|${el.getAttribute("aria-label") || ""}|${el.getAttribute("type") || ""}`;
+      if (key === snap.focusKey) {
+        el.focus({ preventScroll: true });
+        try {
+          if (snap.selStart !== null && el.setSelectionRange) {
+            el.setSelectionRange(snap.selStart, snap.selEnd ?? snap.selStart);
+          }
+        } catch { /* ignore */ }
+        break;
+      }
+    }
+  }
+}
+
 function render() {
+  const snap = captureUiSnapshot();
   clear(appRoot);
   if (!state.user) {
     appRoot.appendChild(renderAuthScreen());
+    restoreUiSnapshot(snap);
     return;
   }
   appRoot.appendChild(renderTopBar());
+  const extraCtx = { state, t, api, toast, render, CITIES, loadAdminData, verifyOtpForOrder, resendOtp };
+  if (state.tab === "tracking") {
+    appRoot.appendChild(renderDedicatedTrackingPage(extraCtx));
+    appRoot.appendChild(renderMobileNav());
+    const m = renderModal();
+    if (m) appRoot.appendChild(m);
+    restoreUiSnapshot(snap);
+    return;
+  }
   const main =
     state.tab === "home"
       ? renderHomeView()
@@ -1608,16 +2270,26 @@ function render() {
         ? renderChatView()
         : state.tab === "orders"
           ? renderOrdersView()
-          : state.tab === "inbox"
-            ? renderInboxView()
-            : state.tab === "support"
-              ? renderSupportView()
-              : state.tab === "brain"
-                ? renderBrainView()
-                : renderShieldView();
+          : state.tab === "addresses"
+            ? renderAddressesView(extraCtx)
+            : state.tab === "inbox"
+              ? renderInboxView()
+              : state.tab === "support"
+                ? renderSupportView()
+                : state.tab === "brain"
+                  ? renderBrainView()
+                  : state.tab === "admin" && state.user.role === "admin"
+                    ? renderAdminDashboardView(extraCtx)
+                    : state.tab === "agent" && (state.user.role === "delivery_agent" || state.user.role === "admin")
+                      ? renderAgentPortalView(extraCtx)
+                      : renderShieldView();
   appRoot.appendChild(h("main", { class: "shell" }, [main, renderRightCart()]));
+  const floatBar = renderFloatingCartBar();
+  if (floatBar) appRoot.appendChild(floatBar);
+  appRoot.appendChild(renderMobileNav());
   const m = renderModal();
   if (m) appRoot.appendChild(m);
+  restoreUiSnapshot(snap);
 }
 
 bootstrap();

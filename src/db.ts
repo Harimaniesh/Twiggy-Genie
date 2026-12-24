@@ -1,19 +1,25 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { scanAndSanitizeDescription, normalizeAllergens } from "./guardrails.js";
 import type { DishRecord, RestaurantRecord, SecurityEvent } from "./types.js";
 
-const DATASET_DIR = resolve(process.cwd(), "data", "twiggy_genie_v1");
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const DATASET_DIR = existsSync(resolve(process.cwd(), "data", "twiggy_genie_v1"))
+  ? resolve(process.cwd(), "data", "twiggy_genie_v1")
+  : resolve(MODULE_DIR, "..", "data", "twiggy_genie_v1");
 
 let _db: DatabaseSync | null = null;
 
 function resolveDbPath(): string {
   const envPath = process.env.TWIGGY_DB_PATH?.trim();
-  if (!envPath) return resolve(process.cwd(), "data", "twiggy.db");
   if (envPath === ":memory:") return ":memory:";
-  return resolve(envPath);
+  if (envPath) return resolve(envPath);
+  // Vercel serverless filesystem is read-only outside /tmp
+  if (process.env.VERCEL) return "/tmp/twiggy.db";
+  return resolve(process.cwd(), "data", "twiggy.db");
 }
 
 export function getDb(): DatabaseSync {
@@ -23,7 +29,8 @@ export function getDb(): DatabaseSync {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA journal_mode = WAL;");
+  // Use DELETE journal mode on ephemeral serverless tmpfs (Vercel) to avoid orphaned WAL files.
+  db.exec(process.env.VERCEL ? "PRAGMA journal_mode = DELETE;" : "PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   initSchema(db);
   seedDatasetIfEmpty(db);
@@ -246,6 +253,94 @@ function initSchema(db: DatabaseSync) {
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS addresses (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT 'Home',
+      recipient_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      house_no TEXT NOT NULL,
+      street TEXT NOT NULL,
+      landmark TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL,
+      state TEXT NOT NULL,
+      postal_code TEXT NOT NULL,
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS delivery_agents (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      vehicle_no TEXT NOT NULL,
+      city TEXT NOT NULL,
+      rating REAL NOT NULL DEFAULT 4.8,
+      active INTEGER NOT NULL DEFAULT 1,
+      current_lat REAL NOT NULL,
+      current_lng REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS location_updates (
+      id TEXT PRIMARY KEY,
+      order_id TEXT NOT NULL,
+      agent_id TEXT,
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      eta_min INTEGER NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS order_messages (
+      id TEXT PRIMARY KEY,
+      order_id TEXT NOT NULL,
+      sender_id TEXT NOT NULL,
+      sender_role TEXT NOT NULL,
+      sender_name TEXT NOT NULL,
+      body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'DELIVERED',
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_id TEXT,
+      actor_role TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS order_delivery_locations (
+      order_id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL,
+      full_address TEXT NOT NULL,
+      house_no TEXT NOT NULL,
+      street TEXT NOT NULL,
+      area TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL,
+      state TEXT NOT NULL,
+      postal_code TEXT NOT NULL,
+      landmark TEXT NOT NULL DEFAULT '',
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      accuracy_m REAL,
+      selection_method TEXT NOT NULL,
+      confirmed INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE,
+      FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_restaurants_city ON restaurants(city);
     CREATE INDEX IF NOT EXISTS idx_dishes_restaurant ON dishes(restaurant_id);
     CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
@@ -254,18 +349,40 @@ function initSchema(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS idx_feedback_user ON interaction_feedback(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tickets_user ON support_tickets(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_addresses_user ON addresses(user_id);
+    CREATE INDEX IF NOT EXISTS idx_locations_order ON location_updates(order_id, recorded_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_order_msgs ON order_messages(order_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
   `);
 
   // Non-destructive column migrations for existing databases
   const migrations = [
     "ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE users ADD COLUMN notify_channels_json TEXT NOT NULL DEFAULT '[\"sms\",\"email\",\"whatsapp\"]'",
+    "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'customer'",
+    "ALTER TABLE users ADD COLUMN language TEXT NOT NULL DEFAULT 'en'",
     "ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'UPI'",
     "ALTER TABLE orders ADD COLUMN payment_ref TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE orders ADD COLUMN delivery_otp_hash TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE orders ADD COLUMN delivery_otp_salt TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE orders ADD COLUMN delivery_otp_verified INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE orders ADD COLUMN delivery_otp_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN agent_id TEXT",
+    "ALTER TABLE orders ADD COLUMN rest_lat REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN rest_lng REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN dest_lat REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN dest_lng REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN agent_lat REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN agent_lng REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN refund_status TEXT NOT NULL DEFAULT 'NONE'",
+    "ALTER TABLE orders ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE support_tickets ADD COLUMN admin_reply TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE support_tickets ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notifications ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'SIMULATED_LOCAL'",
+    "ALTER TABLE notifications ADD COLUMN provider_ref TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE notifications ADD COLUMN error_detail TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE location_updates ADD COLUMN accuracy_m REAL",
+    "ALTER TABLE orders ADD COLUMN detailed_stage INTEGER",
   ];
   for (const sql of migrations) {
     try {
@@ -274,6 +391,45 @@ function initSchema(db: DatabaseSync) {
       // Column already exists
     }
   }
+
+  seedDeliveryAgentsIfEmpty(db);
+}
+
+function seedDeliveryAgentsIfEmpty(db: DatabaseSync) {
+  const row = db.prepare("SELECT COUNT(*) as cnt FROM delivery_agents").get() as { cnt: number };
+  if (row && Number(row.cnt) >= 6) return;
+
+  const agents = [
+    { id: "AG01", name: "Arjun Kumar", phone: "9845011223", vehicle: "KA-01-EQ-4821", city: "Bengaluru", rating: 4.9, lat: 12.978, lng: 77.601 },
+    { id: "AG02", name: "Suresh Patil", phone: "9820033445", vehicle: "MH-02-DZ-7740", city: "Mumbai", rating: 4.8, lat: 19.082, lng: 72.885 },
+    { id: "AG03", name: "Vikram Singh", phone: "9811055667", vehicle: "DL-04-SK-2190", city: "Delhi", rating: 4.7, lat: 28.622, lng: 77.216 },
+    { id: "AG04", name: "Ravi Teja", phone: "9848077889", vehicle: "TS-09-FP-6312", city: "Hyderabad", rating: 4.9, lat: 17.392, lng: 78.494 },
+    { id: "AG05", name: "Karthik Raja", phone: "9840099001", vehicle: "TN-07-CM-5508", city: "Chennai", rating: 4.9, lat: 13.072, lng: 80.262 },
+    { id: "AG06", name: "Omkar Deshmukh", phone: "9822012345", vehicle: "MH-12-PT-9081", city: "Pune", rating: 4.8, lat: 18.528, lng: 73.864 },
+  ];
+  const stmt = db.prepare(
+    `INSERT OR IGNORE INTO delivery_agents (id, user_id, name, phone, vehicle_no, city, rating, active, current_lat, current_lng)
+     VALUES (?, NULL, ?, ?, ?, ?, ?, 1, ?, ?)`
+  );
+  for (const a of agents) {
+    stmt.run(a.id, a.name, a.phone, a.vehicle, a.city, a.rating, a.lat, a.lng);
+  }
+}
+
+export function logAudit(
+  actorId: string | null,
+  actorRole: string,
+  action: string,
+  targetType: string,
+  targetId: string,
+  summary: string
+) {
+  getDb()
+    .prepare(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, summary, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(randomUUID(), actorId, actorRole, action, targetType, targetId, summary.slice(0, 300), Date.now());
 }
 
 function seedDatasetIfEmpty(db: DatabaseSync) {

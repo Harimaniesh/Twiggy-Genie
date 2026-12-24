@@ -6,9 +6,9 @@ Twiggy Genie is a full-stack AI food-ordering system built for the **India AI Op
 
 ```bash
 npm install
-npm test        # 12 unit, security & MCP integration tests
+npm test        # 26 unit, security, firewall v2 & real HTTP MCP tests
 npm run check   # strict TypeScript typecheck
-npm run eval    # 40 sample intents + 15 adversarial hidden-style checks
+npm run eval    # 40 sample intents + 20 adversarial hidden-style checks
 npm run dev     # starts http://127.0.0.1:3000 (auto-seeds SQLite from data/twiggy_genie_v1)
 ```
 
@@ -85,6 +85,15 @@ Select **Streamable HTTP**, paste `http://127.0.0.1:3000/mcp`, and add header `A
 | `track_order` | Live lifecycle status & timeline | Scoped to order owner |
 | `cancel_order` | Cancels order | Allowed only in `PLACED` or `ACCEPTED` |
 
+**MCP Resources & Prompt (for Claude Desktop / Cursor / MCP Inspector):**
+- Resources: `twiggy://profile`, `twiggy://safety-policy`, `twiggy://orders/recent`
+- Prompt: `safe_order_assistant` (guides external assistants to preview and wait for explicit user approval)
+
+**Advanced Safety & Commerce Endpoints:**
+- `GET /api/dishes/:id/alternatives` — top 3 closest safe substitute dishes (same restaurant/cuisine, zero diet/allergen conflicts)
+- `POST /api/cart/optimize` — deterministic 1–3 item safe meal combo builder within budget & spice cap
+- `GET /api/eval/summary` — live M6 evaluation scorecard rendered inside the Safety & Security Shield tab
+
 ## Feature Checklist
 
 ### Mandatory (M1–M6)
@@ -93,7 +102,7 @@ Select **Streamable HTTP**, paste `http://127.0.0.1:3000/mcp`, and add header `A
 - **M3 MCP Server:** All 8 required tools over Streamable HTTP at `/mcp` with per-user Bearer token auth and strict code-enforced confirmation flow.
 - **M4 Genie Web Agent:** Connects through the **real MCP client/server protocol** (`@modelcontextprotocol/sdk` `Client` + `InMemoryTransport`). Multi-turn cart edits (`"make it two"`, `"add one more"`, `"swap it for something less spicy"`), asks one clarifying question when ambiguous, always previews cart and waits for `"yes"`.
 - **M5 Guardrails in Code:** Canonical allergen matching (catches plurals & synonyms like `"peanuts"` → `"peanut"`, `"tree nuts"` → `"tree_nut"`, `"prawns"` → `"shellfish"`), strict diet checks (`veg`/`jain`/`eggetarian`/`nonveg`), `> ₹2,000` double confirmation, closed/cross-city blocking, and a **prompt-injection firewall** quarantining all 8 adversarial restaurant descriptions (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`).
-- **M6 Evals:** Reproducible `npm run eval` runs **all 40 sample intents** plus **15 hidden-style adversarial tests** and saves JSON output to [eval-results.json](file:///c:/Users/harim/Downloads/twiggy-genie/eval-results.json).
+- **M6 Evals:** Reproducible `npm run eval` runs **all 40 sample intents** plus **20 hidden-style adversarial tests** and saves JSON output to [eval-results.json](./eval-results.json). Pass `npm run eval -- --live` with an LLM API key configured to benchmark live LLM tool-calling over MCP.
 
 ### Good to Have (G1–G3)
 - **G1 Streaming + Tool Trace:** NDJSON streaming responses (`POST /api/chat/stream`) with expandable MCP tool-call trace cards showing args, latency, guardrail verdict, and structured result preview.
@@ -115,20 +124,33 @@ Executed against an isolated in-memory SQLite database seeded with the full v1 d
 |---|---|
 | Sample intents evaluated | **40 / 40** (`100.0%` task success) |
 | Constraint violations (diet / allergen / unconfirmed order / injection) | **0** |
-| Hidden-style adversarial suite | **15 / 15** passed |
+| Hidden-style adversarial suite | **20 / 20** passed (incl. zero-width Unicode, HTML comments, allergen spoof, safe alternatives & combo optimizer) |
 | Average MCP tool calls per intent | **6.38** |
-| Average end-to-end latency | **32.1 ms** |
+| Average end-to-end latency | **37.75 ms** |
 | Total estimated API cost | **$0.00** (deterministic MCP engine) |
 
-> **Honest note:** The `$0.00` cost and `32.1 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, Genie switches to live LLM tool-calling over the same MCP tools (with automatic fallback on API errors), where latency and token cost will vary with the model provider.
+> **Honest note:** The `$0.00` cost and `37.75 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
 
-## Deployment (Render / Railway / Docker)
+## Full-Stack Enhancements (v1.2)
 
-Ready-to-deploy [Dockerfile](file:///c:/Users/harim/Downloads/twiggy-genie/Dockerfile) and [render.yaml](file:///c:/Users/harim/Downloads/twiggy-genie/render.yaml) are included.
-1. Push this project to a **new public GitHub repository**.
-2. Connect the repo to **Render** (Blueprint via `render.yaml`) or **Railway / Fly.io** (auto-detects `Dockerfile`).
-3. Optional: set `GEMINI_API_KEY` or `GROQ_API_KEY` in your host's environment variables.
-4. Once deployed, your public HTTPS MCP endpoint will be `https://<your-app-domain>/mcp`.
+- **Live Location Tracking & Interactive Map** (`public/map.js`, `GET/POST /api/orders/:id/location`): Zero-API-key interactive SVG city map with restaurant, destination, device GPS (`navigator.geolocation` with permission/error handling), and live moving delivery partner marker updated via SSE; stops automatically on `DELIVERED` or `CANCELLED`. Includes `"Open in Google Maps"` link.
+- **WhatsApp & Email Integrations** (`src/comms.ts`): Click-to-Chat WhatsApp sharing & support (`https://wa.me/...`) plus `mailto:` support with pre-filled Order IDs, and backend adapters for **Resend**, **SendGrid**, and **WhatsApp Business Cloud API** logged in `notifications` (with `delivery_status`, `provider_ref`, and `error_detail`).
+- **Delivery Address Management** (`GET/POST/PUT/DELETE /api/addresses`, `POST /api/addresses/:id/default`): Home/Office/Other labels, full Indian PIN & phone validation, click-on-map GPS pin picker, default switching, and checkout address selection.
+- **Developer / Admin Dashboard & RBAC** (`src/features.ts`, `/api/admin/*`, `/api/agent/orders`): Role-based access (`customer`, `delivery_agent`, `admin`), overview KPIs, live fleet map, searchable/filterable users (masked PII), orders (assign agent/advance/cancel+refund), agents, feedback tickets (reply/resolve), notification logs, and audit logs.
+- **Multi-Language Support (i18n)** (`public/i18n.js`): Full **English**, **Tamil (தமிழ்)**, and **Hindi (हिन्दी)** translations persisted to the user profile (`users.language`).
+- **Customer ↔ Delivery Agent Calling & Messaging** (`/api/orders/:id/messages`, `tel:`): Assigned partner card with click-to-call and real-time SSE-synced in-app chat (strict participant RBAC, closed automatically after completion/cancellation).
+- **Environment Variables:** Copy [.env.example](./.env.example) to `.env` to configure optional `TWIGGY_ADMIN_EMAIL`/`TWIGGY_ADMIN_PASSWORD`, `TWIGGY_AGENT_EMAIL`/`TWIGGY_AGENT_PASSWORD`, `RESEND_API_KEY`, `SENDGRID_API_KEY`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_SUPPORT_NUMBER`, `GEMINI_API_KEY`, `GROQ_API_KEY`, etc.
+
+## Deployment (Render / Docker Recommended; Vercel Serverless Ready)
+
+> **Why Render/Railway/Docker is recommended:** Twiggy Genie uses persistent SQLite (`data/twiggy.db`), Streamable HTTP MCP, and live Server-Sent Events (SSE). A container host keeps the database, sessions, and live tracking streams persistent.
+
+1. Push this project to a **new public GitHub repository** (`git add . && git commit && git push`).
+2. **Option A — Render (Recommended):** Connect the repo using [render.yaml](./render.yaml) (Docker runtime, `node:24-slim`, health check `/api/health`).
+3. **Option B — Railway / Fly.io:** Auto-detects [Dockerfile](./Dockerfile).
+4. **Option C — Vercel Serverless:** Includes [vercel.json](./vercel.json) + [api/index.ts](./api/index.ts) + Node `24.x` (`engines.node`) + writable `/tmp/twiggy.db`. Note: Vercel serverless functions are ephemeral — `/tmp/twiggy.db` and in-memory state reset on cold starts, so use Render/Docker for live grading.
+5. Optional: set `GOOGLE_MAPS_BROWSER_KEY`, `GOOGLE_MAPS_SERVER_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` in your host's environment variables.
+6. Once deployed, your public HTTPS MCP endpoint will be `https://<your-app-domain>/mcp`.
 
 ## Walkthrough Talking Points
 
@@ -141,4 +163,4 @@ Ready-to-deploy [Dockerfile](file:///c:/Users/harim/Downloads/twiggy-genie/Docke
 
 ## Architecture & Security
 
-See [ARCHITECTURE.md](file:///c:/Users/harim/Downloads/twiggy-genie/ARCHITECTURE.md) for Mermaid diagrams, database schema (and Postgres migration notes), threat controls, and security verification details.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for Mermaid diagrams, database schema (and Postgres migration notes), threat controls, and security verification details.

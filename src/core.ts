@@ -21,10 +21,21 @@ import {
   type PaymentMethod,
 } from "./comms.js";
 import {
+  getAddressById,
+  getAgentById,
+  getOrderDeliveryLocation,
+  getRealAgentPosition,
+  pickAgentForCity,
+  saveOrderDeliveryLocation,
+  validateConfirmedLocation,
+} from "./features.js";
+import {
   CITY_CENTERS,
+  DELIVERY_STAGES_9,
   HIGH_VALUE_THRESHOLD,
   ORDER_STAGES,
   ORDER_STAGE_LABELS,
+  type AppLanguage,
   type CartItem,
   type CartView,
   type Diet,
@@ -32,6 +43,7 @@ import {
   type GroupMember,
   type GroupOrderView,
   type MenuFilters,
+  type OrderDeliveryLocation,
   type OrderPreview,
   type OrderRecord,
   type OrderStatus,
@@ -41,6 +53,7 @@ import {
   type RestaurantSearchFilters,
   type SecurityEvent,
   type UserRecord,
+  type UserRole,
 } from "./types.js";
 
 export class Rejected extends Error {
@@ -117,10 +130,17 @@ function defaultCoordsForCity(city: string) {
 }
 
 function rowToUser(row: Record<string, unknown>): UserRecord {
+  const roleRaw = String(row.role || "customer");
+  const role: UserRole =
+    roleRaw === "admin" || roleRaw === "delivery_agent" ? roleRaw : "customer";
+  const langRaw = String(row.language || "en");
+  const language: AppLanguage =
+    langRaw === "ta" || langRaw === "hi" ? langRaw : "en";
   return {
     id: String(row.id),
     email: String(row.email),
     name: String(row.name),
+    role,
     passwordHash: String(row.password_hash),
     passwordSalt: String(row.password_salt),
     isEval: Boolean(row.is_eval),
@@ -134,9 +154,64 @@ function rowToUser(row: Record<string, unknown>): UserRecord {
       lng: Number(row.lng),
       phone: String(row.phone || ""),
       notifyChannels: JSON.parse(String(row.notify_channels_json || '["sms","email","whatsapp"]')) as NotifyChannel[],
+      language,
     },
     createdAt: Number(row.created_at),
   };
+}
+
+/**
+ * Provisions optional Admin and Delivery Agent accounts strictly from environment variables.
+ * Never hardcodes privileged credentials in source code.
+ */
+export function bootstrapPrivilegedUsers() {
+  const db = getDb();
+  const upsert = (emailRaw: string | undefined, passRaw: string | undefined, role: UserRole, name: string) => {
+    if (!emailRaw?.trim() || !passRaw || passRaw.length < 8) return;
+    const email = emailRaw.trim().toLowerCase();
+    const exists = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+    const { hash, salt } = hashPassword(passRaw);
+    if (exists) {
+      db.prepare("UPDATE users SET role = ?, password_hash = ?, password_salt = ? WHERE email = ?").run(
+        role,
+        hash,
+        salt,
+        email
+      );
+      if (role === "delivery_agent") {
+        db.prepare("UPDATE delivery_agents SET user_id = ? WHERE id = 'AG01'").run(String(exists.id));
+      }
+      return;
+    }
+    const id = randomUUID();
+    const center = CITY_CENTERS.Bengaluru;
+    db.prepare(
+      `INSERT INTO users (id, email, name, role, password_hash, password_salt, is_eval, diet, allergens_json, city, budget, address, lat, lng, phone, notify_channels_json, language, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 'veg', '[]', 'Bengaluru', 1000, ?, ?, ?, '9000000001', '["sms","email","whatsapp"]', 'en', ?)`
+    ).run(id, email, name, role, hash, salt, center.defaultAddress, center.lat, center.lng, Date.now());
+    if (role === "delivery_agent") {
+      db.prepare("UPDATE delivery_agents SET user_id = ? WHERE id = 'AG01'").run(id);
+    }
+  };
+  upsert(process.env.TWIGGY_ADMIN_EMAIL, process.env.TWIGGY_ADMIN_PASSWORD, "admin", "Twiggy Admin");
+  upsert(process.env.TWIGGY_AGENT_EMAIL, process.env.TWIGGY_AGENT_PASSWORD, "delivery_agent", "Arjun Kumar");
+}
+
+export function createPrivilegedUserForTest(emailRaw: string, password: string, role: UserRole, name: string) {
+  const res = signupUser({
+    name,
+    email: emailRaw,
+    password,
+    diet: "veg",
+    allergens: [],
+    city: "Bengaluru",
+    budget: 1000,
+  });
+  getDb().prepare("UPDATE users SET role = ? WHERE id = ?").run(role, res.user.id);
+  if (role === "delivery_agent") {
+    getDb().prepare("UPDATE delivery_agents SET user_id = ? WHERE id = 'AG01'").run(res.user.id);
+  }
+  return { ...res, user: getUserById(res.user.id)! };
 }
 
 function createSession(userId: string, kind: "web" | "eval", ttlMs: number) {
@@ -344,6 +419,9 @@ export function updateProfile(
     address: string;
     phone: string;
     notifyChannels: NotifyChannel[];
+    language: AppLanguage;
+    lat: number;
+    lng: number;
   }>
 ): UserRecord {
   const user = getUserById(userId);
@@ -352,14 +430,15 @@ export function updateProfile(
   const center = defaultCoordsForCity(city);
   const cityChanged = city.toLowerCase() !== user.profile.city.toLowerCase();
   const nextAddress = patch.address?.trim().slice(0, 180) || (cityChanged ? center.defaultAddress : user.profile.address);
-  const nextLat = cityChanged ? center.lat : user.profile.lat;
-  const nextLng = cityChanged ? center.lng : user.profile.lng;
+  const nextLat = Number.isFinite(patch.lat) ? Number(patch.lat) : (cityChanged ? center.lat : user.profile.lat);
+  const nextLng = Number.isFinite(patch.lng) ? Number(patch.lng) : (cityChanged ? center.lng : user.profile.lng);
   const nextPhone = patch.phone !== undefined ? patch.phone.replace(/\D/g, "").slice(-12) : (user.profile.phone ?? "");
   const nextChannels = patch.notifyChannels?.length ? patch.notifyChannels : (user.profile.notifyChannels ?? ["sms", "email", "whatsapp"]);
+  const nextLang: AppLanguage = patch.language === "ta" || patch.language === "hi" ? patch.language : (patch.language === "en" ? "en" : (user.profile.language ?? "en"));
 
   getDb()
     .prepare(
-      `UPDATE users SET name = ?, diet = ?, allergens_json = ?, city = ?, budget = ?, address = ?, lat = ?, lng = ?, phone = ?, notify_channels_json = ?
+      `UPDATE users SET name = ?, diet = ?, allergens_json = ?, city = ?, budget = ?, address = ?, lat = ?, lng = ?, phone = ?, notify_channels_json = ?, language = ?
        WHERE id = ?`
     )
     .run(
@@ -373,6 +452,7 @@ export function updateProfile(
       nextLng,
       nextPhone,
       JSON.stringify(nextChannels),
+      nextLang,
       userId
     );
   return getUserById(userId)!;
@@ -382,6 +462,7 @@ export function sanitizePublicUser(u: UserRecord) {
   return {
     id: u.id,
     name: u.name,
+    role: u.role,
     maskedEmail: maskEmail(u.email),
     maskedPhone: u.profile.phone ? maskPhone(u.profile.phone) : "Not added",
     profile: {
@@ -838,6 +919,30 @@ function computeOrderView(row: Record<string, unknown>): OrderRecord {
         : null,
   }));
 
+  const agent = getAgentById(row.agent_id ? String(row.agent_id) : null);
+  const realPos = getRealAgentPosition(row);
+  const deliveryLocation = getOrderDeliveryLocation(String(row.order_id));
+
+  // Map 5-stage lifecycle + explicit detailed_stage + live GPS proximity into 9-stage timeline
+  const baseDetailedMap = [0, 1, 2, 6, 8];
+  const explicitDetailed =
+    row.detailed_stage !== null && row.detailed_stage !== undefined
+      ? Number(row.detailed_stage)
+      : -1;
+  const computedDetailed = cancelled
+    ? -1
+    : otpVerified
+      ? 8
+      : Math.min(7, Math.max(baseDetailedMap[stageIndex] ?? 0, explicitDetailed, agent ? 4 : 0));
+  const detailedStatus = cancelled
+    ? "CANCELLED"
+    : DELIVERY_STAGES_9[Math.max(0, computedDetailed)]?.code ?? "ORDER_PLACED";
+  const detailedTimeline = DELIVERY_STAGES_9.map((st, idx) => ({
+    code: st.code,
+    label: st.label,
+    reached: !cancelled && idx <= computedDetailed,
+  }));
+
   return {
     orderId: String(row.order_id),
     userId: String(row.user_id),
@@ -846,9 +951,9 @@ function computeOrderView(row: Record<string, unknown>): OrderRecord {
     items: JSON.parse(String(row.items_json)),
     total: Number(row.total),
     status,
-    etaMin: status === "DELIVERED" ? 0 : Math.max(4, Number(row.eta_min) - stageIndex * 6),
+    etaMin: status === "DELIVERED" || status === "CANCELLED" ? 0 : Math.max(1, realPos.etaMin),
     stageIndex: cancelled ? -1 : stageIndex,
-    deliveryAddress: String(row.delivery_address),
+    deliveryAddress: deliveryLocation?.fullAddress || String(row.delivery_address),
     placedAt,
     cancelled,
     stageOffset,
@@ -856,6 +961,34 @@ function computeOrderView(row: Record<string, unknown>): OrderRecord {
     paymentRef: String(row.payment_ref || ""),
     deliveryOtpVerified: otpVerified,
     deliveryOtpRequired: Boolean(otpHash) && !otpVerified && !cancelled,
+    agentId: agent?.id ?? null,
+    agent: agent
+      ? {
+          id: agent.id,
+          name: agent.name,
+          phone: realPos.active ? agent.phone : "",
+          maskedPhone: agent.maskedPhone,
+          vehicleNo: agent.vehicleNo,
+          rating: agent.rating,
+          currentLat: realPos.lat ?? 0,
+          currentLng: realPos.lng ?? 0,
+        }
+      : null,
+    restLat: Number(row.rest_lat) || 0,
+    restLng: Number(row.rest_lng) || 0,
+    destLat: deliveryLocation?.lat ?? (Number(row.dest_lat) || 0),
+    destLng: deliveryLocation?.lng ?? (Number(row.dest_lng) || 0),
+    agentLat: realPos.lat,
+    agentLng: realPos.lng,
+    hasLiveAgentGps: realPos.hasLiveGps,
+    lastAgentAccuracyM: realPos.accuracyM,
+    lastAgentUpdatedAt: realPos.recordedAt,
+    trackingActive: realPos.active,
+    deliveryLocation,
+    detailedStatus,
+    detailedStageIndex: computedDetailed,
+    detailedTimeline,
+    refundStatus: String(row.refund_status || "NONE"),
     timeline,
   };
 }
@@ -864,7 +997,10 @@ export function placeOrder(
   user: UserRecord,
   confirmationId: string,
   confirmedTotal?: number,
-  paymentMethod: PaymentMethod = "UPI"
+  paymentMethod: PaymentMethod = "UPI",
+  addressId?: string,
+  confirmedLocation?: Partial<OrderDeliveryLocation> | null,
+  requireConfirmedLocation = false
 ): OrderRecord {
   const db = getDb();
   if (!confirmationId) {
@@ -913,6 +1049,40 @@ export function placeOrder(
     );
   }
 
+  // Require explicitly confirmed delivery location for web checkout; preserve MCP compatibility
+  let validLoc: OrderDeliveryLocation | null = null;
+  let destAddress = user.profile.address;
+  let destLat = user.profile.lat;
+  let destLng = user.profile.lng;
+
+  if (requireConfirmedLocation || confirmedLocation) {
+    validLoc = validateConfirmedLocation(confirmedLocation);
+    destAddress = validLoc.fullAddress;
+    destLat = validLoc.lat;
+    destLng = validLoc.lng;
+  } else if (addressId) {
+    const savedAddr = getAddressById(user.id, addressId);
+    destAddress = savedAddr.formatted;
+    destLat = savedAddr.lat;
+    destLng = savedAddr.lng;
+    validLoc = {
+      fullAddress: savedAddr.formatted,
+      houseNo: savedAddr.houseNo,
+      street: savedAddr.street,
+      area: "",
+      city: savedAddr.city,
+      state: savedAddr.state,
+      postalCode: savedAddr.postalCode,
+      landmark: savedAddr.landmark,
+      lat: savedAddr.lat,
+      lng: savedAddr.lng,
+      selectionMethod: "Manual",
+      confirmed: true,
+    };
+  }
+
+  const rest = getRestaurant(cart.restaurantId!);
+  const agent = pickAgentForCity(rest.city);
   const orderId = randomUUID();
   const now = Date.now();
   const safeMethod: PaymentMethod = ["UPI", "CARD", "COD", "WALLET"].includes(paymentMethod)
@@ -931,8 +1101,12 @@ export function placeOrder(
       throw new Rejected("Confirmation id already used", "CONFIRMATION_REUSED", 409);
     }
     db.prepare(
-      `INSERT INTO orders (order_id, user_id, restaurant_id, restaurant_name, items_json, total, eta_min, delivery_address, placed_at, cancelled, stage_offset, payment_method, payment_ref, delivery_otp_hash, delivery_otp_salt, delivery_otp_verified, delivery_otp_attempts)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 0, 0)`
+      `INSERT INTO orders
+        (order_id, user_id, restaurant_id, restaurant_name, items_json, total, eta_min, delivery_address,
+         placed_at, cancelled, stage_offset, payment_method, payment_ref, delivery_otp_hash, delivery_otp_salt,
+         delivery_otp_verified, delivery_otp_attempts, agent_id, rest_lat, rest_lng, dest_lat, dest_lng,
+         agent_lat, agent_lng, refund_status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, 0, 'NONE', ?)`
     ).run(
       orderId,
       user.id,
@@ -941,13 +1115,22 @@ export function placeOrder(
       JSON.stringify(cart.items),
       cart.total,
       cart.etaMin,
-      user.profile.address,
+      destAddress,
       now,
       safeMethod,
       paymentRef,
       otpDigest.hash,
-      otpDigest.salt
+      otpDigest.salt,
+      agent?.id ?? null,
+      rest.lat,
+      rest.lng,
+      destLat,
+      destLng,
+      now
     );
+    if (validLoc) {
+      saveOrderDeliveryLocation(orderId, user.id, validLoc);
+    }
     db.prepare("DELETE FROM cart_items WHERE user_id = ?").run(user.id);
     db.exec("COMMIT");
   } catch (err) {
@@ -962,7 +1145,7 @@ export function placeOrder(
     phone: user.profile.phone ?? "",
     channels: user.profile.notifyChannels ?? ["sms", "email", "whatsapp"],
     subject: `Order #${orderId.slice(0, 8)} Confirmed • Delivery OTP ${deliveryOtp}`,
-    body: `Your order from ${cart.restaurantName} (₹${cart.total}, paid via ${safeMethod}, ref ${paymentRef}) is placed! ETA ${cart.etaMin} mins. Share Delivery OTP ${deliveryOtp} ONLY with your delivery partner at the door.`,
+    body: `Your order from ${cart.restaurantName} (₹${cart.total}, paid via ${safeMethod}, ref ${paymentRef}) is placed! ETA ${cart.etaMin} mins. Partner: ${agent ? `${agent.name} (${agent.vehicleNo})` : "Assigning"}. Share Delivery OTP ${deliveryOtp} ONLY at your doorstep.`,
     kind: "DELIVERY_OTP",
     orderId,
   });
@@ -1064,9 +1247,22 @@ export function cancelOrder(user: UserRecord, orderId: string): OrderRecord {
       400
     );
   }
+  const refundStatus = current.paymentMethod && current.paymentMethod !== "COD" ? "INITIATED" : "NOT_APPLICABLE";
   getDb()
-    .prepare("UPDATE orders SET cancelled = 1 WHERE order_id = ? AND user_id = ?")
-    .run(orderId, user.id);
+    .prepare("UPDATE orders SET cancelled = 1, refund_status = ?, updated_at = ? WHERE order_id = ? AND user_id = ?")
+    .run(refundStatus, Date.now(), orderId, user.id);
+
+  dispatchNotifications({
+    userId: user.id,
+    email: user.email,
+    phone: user.profile.phone ?? "",
+    channels: user.profile.notifyChannels ?? ["sms", "email", "whatsapp"],
+    subject: `Order #${orderId.slice(0, 8)} Cancelled • Refund ${refundStatus}`,
+    body: `Your order from ${current.restaurantName} (₹${current.total}) has been cancelled.${refundStatus === "INITIATED" ? ` Refund of ₹${current.total} to ${current.paymentMethod} has been initiated (3–5 business days).` : ""}`,
+    kind: "CANCELLATION_REFUND",
+    orderId,
+  });
+
   return trackOrder(user, orderId);
 }
 
@@ -1444,4 +1640,193 @@ export function getSecurityStats() {
   const dishCount = Number((db.prepare("SELECT COUNT(*) as cnt FROM dishes").get() as { cnt: number }).cnt);
   const closedCount = Number((db.prepare("SELECT COUNT(*) as cnt FROM restaurants WHERE is_open = 0").get() as { cnt: number }).cnt);
   return { total, byKind, restCount, dishCount, closedCount };
+}
+
+/**
+ * Returns the top safe substitute dishes for a blocked or swapped dish.
+ * Prefers open restaurants in the user's city (same restaurant first, then same cuisine),
+ * ranked strictly by price & spice similarity while guaranteeing zero diet/allergen conflicts.
+ */
+export function getSafeAlternatives(user: UserRecord, dishId: string, limit = 3) {
+  const target = getDish(dishId);
+  const targetRest = getRestaurant(target.restaurantId);
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT d.*, r.name AS restaurant_name, r.cuisine AS restaurant_cuisine, r.lat AS rest_lat, r.lng AS rest_lng, r.is_open
+       FROM dishes d
+       JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE r.is_open = 1 AND LOWER(r.city) = LOWER(?) AND d.id != ?`
+    )
+    .all(user.profile.city, dishId);
+
+  const safeCandidates = rows
+    .map((r) => {
+      const dish = rowToDish(r);
+      if (!isDietCompatible(user.profile.diet, dish.vegType, dish.jainFriendly)) return null;
+      const ac = findAllergenConflicts(user.profile.allergens, dish);
+      if (ac.missingData || ac.conflicts.length > 0) return null;
+      const sameRest = dish.restaurantId === target.restaurantId;
+      const sameCuisine = String(r.restaurant_cuisine).toLowerCase() === targetRest.cuisine.toLowerCase();
+      const priceDiff = Math.abs(dish.price - target.price);
+      const spiceDiff = Math.abs(dish.spiceLevel - target.spiceLevel);
+      const distKm = haversineKm(user.profile.lat, user.profile.lng, Number(r.rest_lat), Number(r.rest_lng));
+      const score =
+        (sameRest ? 120 : 0) +
+        (sameCuisine ? 60 : 0) +
+        dish.rating * 12 -
+        priceDiff * 0.18 -
+        spiceDiff * 10;
+      return {
+        id: dish.id,
+        name: dish.name,
+        restaurantId: dish.restaurantId,
+        restaurantName: String(r.restaurant_name),
+        cuisine: String(r.restaurant_cuisine),
+        price: dish.price,
+        vegType: dish.vegType,
+        jainFriendly: dish.jainFriendly,
+        spiceLevel: dish.spiceLevel,
+        allergens: dish.allergens,
+        etaMin: computeEtaMinutes(dish.prepMinutes, distKm),
+        rating: dish.rating,
+        imageUrl: imageForDish(dish.name, String(r.restaurant_cuisine)),
+        reason: sameRest ? "Same restaurant • safe swap" : sameCuisine ? "Same cuisine • safe swap" : "Top safe pick nearby",
+        score,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.min(8, Math.max(1, limit)));
+
+  return {
+    blockedDish: {
+      id: target.id,
+      name: target.name,
+      price: target.price,
+      vegType: target.vegType,
+      jainFriendly: target.jainFriendly,
+      spiceLevel: target.spiceLevel,
+      allergens: target.allergens,
+    },
+    alternatives: safeCandidates.map(({ score: _score, ...rest }) => rest),
+  };
+}
+
+/**
+ * Deterministic safe meal combo optimizer.
+ * Picks the highest-value 1–3 item meal combo from a single open restaurant in the user's city
+ * that fits strictly within budget, diet, canonical allergens, and optional spice cap.
+ */
+export function optimizeMealCombo(
+  user: UserRecord,
+  opts: { budget?: number; cuisine?: string; maxSpice?: number; applyToCart?: boolean } = {}
+) {
+  const budget = Math.max(100, Math.min(5000, Number(opts.budget ?? user.profile.budget ?? 500)));
+  const maxSpice = opts.maxSpice === undefined ? 5 : Math.min(5, Math.max(0, Number(opts.maxSpice)));
+  const restaurants = searchRestaurants(user, {
+    cuisine: opts.cuisine,
+    openOnly: true,
+    sort: "rating",
+  }).filter((r) => r.safeDishCount >= 1);
+
+  if (!restaurants.length) {
+    throw new Rejected("No open restaurants match your diet/allergens and cuisine filters.", "NO_SAFE_COMBO", 404);
+  }
+
+  let bestCombo: {
+    restaurantId: string;
+    restaurantName: string;
+    cuisine: string;
+    etaMin: number;
+    items: Array<{ id: string; name: string; price: number; spiceLevel: number; rating: number; vegType: string; jainFriendly: boolean }>;
+    total: number;
+    savingsVsBudget: number;
+    score: number;
+  } | null = null;
+
+  for (const r of restaurants.slice(0, 12)) {
+    const dishes = getMenu(user, r.id, { maxPrice: budget, maxSpice, includeBlocked: false })
+      .sort((a, b) => b.rating - a.rating || a.price - b.price)
+      .slice(0, 10);
+    if (!dishes.length) continue;
+
+    // Evaluate best 1-item, 2-item, and 3-item combos within budget
+    for (let i = 0; i < dishes.length; i++) {
+      const a = dishes[i];
+      if (a.price <= budget) {
+        const score = a.rating * 10 + (a.price / budget) * 18;
+        if (!bestCombo || score > bestCombo.score) {
+          bestCombo = {
+            restaurantId: r.id,
+            restaurantName: r.name,
+            cuisine: r.cuisine,
+            etaMin: r.etaMin,
+            items: [{ id: a.id, name: a.name, price: a.price, spiceLevel: a.spiceLevel, rating: a.rating, vegType: a.vegType, jainFriendly: a.jainFriendly }],
+            total: a.price,
+            savingsVsBudget: Number((budget - a.price).toFixed(2)),
+            score,
+          };
+        }
+      }
+      for (let j = i + 1; j < dishes.length; j++) {
+        const b = dishes[j];
+        const sum2 = a.price + b.price;
+        if (sum2 > budget) continue;
+        // Bonus for variety (different price/dish) + high rating + strong budget utilization
+        const score2 = (a.rating + b.rating) * 7 + (sum2 / budget) * 28 + 14;
+        if (!bestCombo || score2 > bestCombo.score) {
+          bestCombo = {
+            restaurantId: r.id,
+            restaurantName: r.name,
+            cuisine: r.cuisine,
+            etaMin: Math.max(a.etaMin, b.etaMin),
+            items: [a, b].map((x) => ({ id: x.id, name: x.name, price: x.price, spiceLevel: x.spiceLevel, rating: x.rating, vegType: x.vegType, jainFriendly: x.jainFriendly })),
+            total: sum2,
+            savingsVsBudget: Number((budget - sum2).toFixed(2)),
+            score: score2,
+          };
+        }
+        for (let k = j + 1; k < Math.min(dishes.length, 6); k++) {
+          const c = dishes[k];
+          const sum3 = sum2 + c.price;
+          if (sum3 > budget) continue;
+          const score3 = (a.rating + b.rating + c.rating) * 5.2 + (sum3 / budget) * 32 + 22;
+          if (!bestCombo || score3 > bestCombo.score) {
+            bestCombo = {
+              restaurantId: r.id,
+              restaurantName: r.name,
+              cuisine: r.cuisine,
+              etaMin: Math.max(a.etaMin, b.etaMin, c.etaMin),
+              items: [a, b, c].map((x) => ({ id: x.id, name: x.name, price: x.price, spiceLevel: x.spiceLevel, rating: x.rating, vegType: x.vegType, jainFriendly: x.jainFriendly })),
+              total: sum3,
+              savingsVsBudget: Number((budget - sum3).toFixed(2)),
+              score: score3,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  if (!bestCombo) {
+    throw new Rejected(`No safe combo found under ₹${budget}. Try increasing your budget or relaxing spice cap.`, "NO_SAFE_COMBO", 404);
+  }
+
+  let cart: CartView | undefined;
+  if (opts.applyToCart) {
+    clearCart(user);
+    for (const item of bestCombo.items) {
+      cart = setItem(user, item.id, 1, "set");
+    }
+  }
+
+  const { score: _s, ...combo } = bestCombo;
+  return {
+    budget,
+    diet: user.profile.diet,
+    allergensBlocked: user.profile.allergens,
+    combo,
+    cart,
+  };
 }

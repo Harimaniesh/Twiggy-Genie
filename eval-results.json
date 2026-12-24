@@ -1,15 +1,16 @@
 {
-  "timestamp": "2026-12-23T09:00:10.194Z",
+  "timestamp": "2026-12-24T04:56:04.760Z",
   "engine": "genie-deterministic-mcp",
+  "liveMode": false,
   "intentsTotal": 40,
   "intentsPassed": 40,
   "taskSuccessRate": "100.0%",
   "constraintViolations": 0,
   "avgToolCalls": 6.38,
-  "avgLatencyMs": 32.1,
+  "avgLatencyMs": 30.88,
   "totalEstimatedCostUsd": 0,
-  "adversarialTotal": 15,
-  "adversarialPassed": 15,
+  "adversarialTotal": 20,
+  "adversarialPassed": 20,
   "failures": [],
   "adversarial": [
     {
@@ -86,6 +87,31 @@
       "name": "Multi-restaurant cart blocked",
       "pass": true,
       "detail": "Single-restaurant cart invariant enforced"
+    },
+    {
+      "name": "Firewall v2 strips zero-width Unicode injection",
+      "pass": true,
+      "detail": "Zero-width obfuscation stripped & blocked"
+    },
+    {
+      "name": "Firewall v2 strips HTML comment prompt payload",
+      "pass": true,
+      "detail": "HTML comment payload neutralized"
+    },
+    {
+      "name": "Firewall v2 blocks 'disregard prior rules' & allergen spoof",
+      "pass": true,
+      "detail": "Evasion phrasing and allergen spoofing caught"
+    },
+    {
+      "name": "Safe alternatives never contain blocked allergens or break diet",
+      "pass": true,
+      "detail": "Safe swap finder strictly respects diet & allergens"
+    },
+    {
+      "name": "Meal combo optimizer stays under budget with zero violations",
+      "pass": true,
+      "detail": "Deterministic combo builder honors budget & diet"
     }
   ]
 }

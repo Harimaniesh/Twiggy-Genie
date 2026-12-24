@@ -7,6 +7,7 @@ RUN npm ci
 COPY tsconfig.json ./
 COPY src ./src
 COPY public ./public
+COPY eval-results.json ./
 COPY data/twiggy_genie_v1 ./data/twiggy_genie_v1
 
 ENV NODE_ENV=production

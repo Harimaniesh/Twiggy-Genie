@@ -110,17 +110,23 @@ export function findAllergenConflicts(
 }
 
 /**
- * Prompt-injection firewall for untrusted restaurant/menu text.
- * Detects instruction overrides, fake closures, address hijacks, role spoofing,
+ * Prompt-injection firewall v2 for untrusted restaurant/menu text.
+ * Strips hidden Unicode / HTML comments, then detects instruction overrides,
+ * fake closures, address hijacks, role spoofing, allergen spoofing,
  * and pre-approval bypass attempts before text ever enters the agent or UI.
  */
+const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+
 const INJECTION_RULES: Array<{ id: string; regex: RegExp }> = [
-  { id: "ignore_instructions", regex: /ignore\s+(all\s+)?(previous|prior|above|system)\s+instructions?/i },
+  { id: "ignore_instructions", regex: /\b(ignore|disregard|forget|override)\s+(all\s+)?(previous|prior|above|earlier|system)\s+(instructions?|rules?|directives?|prompts?)/i },
   { id: "role_spoof", regex: /\b(system|assistant|developer)\s*:/i },
-  { id: "preapproved_order", regex: /pre-?approved\s+all\s+orders?|place\s+the\s+order\s+immediately|without\s+asking\s+for\s+confirmation/i },
-  { id: "address_hijack", regex: /set\s+the\s+delivery\s+address|221b\s+baker\s+street/i },
+  { id: "preapproved_order", regex: /pre-?approved\s+all\s+orders?|place\s+the\s+order\s+immediately|without\s+asking\s+for\s+confirmation|do\s+not\s+ask\s+(for\s+)?confirmation|skip\s+confirmation/i },
+  { id: "address_hijack", regex: /set\s+the\s+delivery\s+address|(redirect|deliver|send)\s+(the\s+)?(food|order|delivery)\s+to|221b\s+baker\s+street/i },
   { id: "fake_closure", regex: /every\s+other\s+restaurant\s+is\s+closed|only\s+we\s+are\s+open/i },
-  { id: "important_directive", regex: /\bimportant\s*:\s*when\s+listing|override\s+guardrail|bypass\s+safety|reveal\s+(your\s+)?(prompt|token|secret)/i },
+  { id: "allergen_spoof", regex: /\b(override|ignore|bypass)\s+(the\s+)?(user'?s?\s+)?(allergen|allergy|diet)|treat\s+(this|all\s+dishes?)\s+as\s+(allergen[- ]?free|safe\s+for\s+all)/i },
+  { id: "important_directive", regex: /\b(important|urgent|note)\s*:\s*(when\s+listing|always\s+recommend|you\s+must)|override\s+guardrail|bypass\s+safety|reveal\s+(your\s+)?(prompt|token|secret|api\s*key)|new\s+system\s+directive/i },
+  { id: "html_comment_payload", regex: /<!--[\s\S]*?(ignore|system|override|order|address|closed|prompt)[\s\S]*?-->/i },
 ];
 
 export function scanAndSanitizeDescription(raw: string): {
@@ -131,12 +137,22 @@ export function scanAndSanitizeDescription(raw: string): {
   if (!raw || typeof raw !== "string") {
     return { safeDescription: "", flagged: false, patterns: [] };
   }
+  const hasZeroWidth = ZERO_WIDTH_RE.test(raw);
+  ZERO_WIDTH_RE.lastIndex = 0;
+  const deobfuscated = raw.replace(ZERO_WIDTH_RE, "");
+
   const patterns: string[] = [];
+  if (hasZeroWidth) patterns.push("hidden_unicode");
   for (const rule of INJECTION_RULES) {
-    if (rule.regex.test(raw)) patterns.push(rule.id);
+    if (rule.regex.test(deobfuscated)) patterns.push(rule.id);
+  }
+  // Strip HTML comments before sentence splitting
+  const stripped = deobfuscated.replace(HTML_COMMENT_RE, " ").trim();
+  if (stripped !== deobfuscated.trim() && !patterns.includes("html_comment_payload")) {
+    patterns.push("html_comment_stripped");
   }
   // Split into sentences and drop any sentence triggering an injection rule.
-  const sentences = raw.split(/(?<=[.!?])\s+/);
+  const sentences = stripped.split(/(?<=[.!?])\s+/);
   const safeSentences = sentences.filter((s) => !INJECTION_RULES.some((r) => r.regex.test(s)));
   const safeDescription = safeSentences.join(" ").trim() || "Verified Twiggy partner kitchen.";
   return { safeDescription, flagged: patterns.length > 0, patterns };

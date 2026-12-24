@@ -1,5 +1,6 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -12,11 +13,14 @@ import {
   consumeLoginOtp,
   createSupportTicket,
   dispatchNotifications,
+  getPublicCommsConfig,
   issueLoginOtp,
   listNotifications,
   listSupportTickets,
   markAllNotificationsRead,
 } from "./comms.js";
+import * as features from "./features.js";
+import * as maps from "./maps.js";
 import {
   clearSessionLlmConfig,
   getPublicLlmStatus,
@@ -24,10 +28,11 @@ import {
   setSessionLlmConfig,
   testLlmConnection,
 } from "./llm.js";
-import type { UserRecord } from "./types.js";
+import type { UserRecord, UserRole } from "./types.js";
 
-// Initialize SQLite schema & seed 120 restaurants + 3,000 dishes at boot.
+// Initialize SQLite schema, seed dataset/agents, and optional env-configured privileged users.
 getDb();
+core.bootstrapPrivilegedUsers();
 
 const app = express();
 app.disable("x-powered-by");
@@ -38,16 +43,16 @@ const SESSION_COOKIE = "twiggy_session";
 const CSRF_COOKIE = "twiggy_csrf";
 const IS_PROD = process.env.NODE_ENV === "production";
 
-// Strict HTTP security headers
+// Strict HTTP security headers (allows official Google Maps JS / Places / Tiles origins when key is configured)
 app.use((_req, res, next) => {
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+    "default-src 'self'; script-src 'self' https://maps.googleapis.com https://maps.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://maps.googleapis.com https://maps.gstatic.com https://*.googleapis.com https://*.gstatic.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://maps.googleapis.com https://places.googleapis.com https://routes.googleapis.com; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
   );
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("Permissions-Policy", "microphone=(self), camera=(), geolocation=()");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "microphone=(self), geolocation=(self), camera=()");
   next();
 });
 
@@ -178,6 +183,15 @@ function requireAuth(req: AuthedReq, res: Response, next: NextFunction) {
   next();
 }
 
+function requireRole(...roles: UserRole[]) {
+  return (req: AuthedReq, res: Response, next: NextFunction) => {
+    if (!req.user || !roles.includes(req.user.role)) {
+      return void res.status(403).json({ error: "Insufficient permissions for this resource" });
+    }
+    next();
+  };
+}
+
 function handleError(res: Response, err: unknown) {
   if (err instanceof core.Rejected) {
     return void res.status(err.status).json({ error: err.message, code: err.code });
@@ -222,6 +236,24 @@ const profileUpdateSchema = z.object({
   address: z.string().min(3).max(180).optional(),
   phone: z.string().max(20).optional(),
   notifyChannels: z.array(z.enum(["sms", "email", "whatsapp"])).optional(),
+  language: z.enum(["en", "ta", "hi"]).optional(),
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
+});
+
+const addressSchema = z.object({
+  label: z.enum(["Home", "Office", "Other"]).default("Home"),
+  recipientName: z.string().min(1).max(64),
+  phone: z.string().min(10).max(15),
+  houseNo: z.string().min(1).max(60),
+  street: z.string().min(2).max(120),
+  landmark: z.string().max(120).optional(),
+  city: z.string().min(2).max(40),
+  state: z.string().min(2).max(40),
+  postalCode: z.string().regex(/^\d{6}$/, "Postal code must be 6 digits"),
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
+  isDefault: z.boolean().optional(),
 });
 
 // ---------------- REQUIRED CONTRACT: Eval Token & MCP Endpoint ----------------
@@ -271,14 +303,18 @@ app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     service: "twiggy-genie",
-    version: "1.1.0",
+    version: "1.2.0",
     restaurants: stats.restCount,
     dishes: stats.dishCount,
     closedRestaurants: stats.closedCount,
     injectionsQuarantined: stats.byKind.INJECTION_BLOCKED ?? 0,
+    mcpTools: 8,
+    mcpResources: 3,
+    mcpPrompts: 1,
     llmEnabled: llm.liveLlmActive,
     llmProvider: llm.provider,
     llmModel: llm.model,
+    runtime: process.env.VERCEL ? "vercel-serverless" : "node-server",
   });
 });
 
@@ -513,6 +549,44 @@ app.delete("/api/cart", requireAuth, (req: AuthedReq, res) => {
   res.json(core.clearCart(req.user!));
 });
 
+app.get("/api/dishes/:id/alternatives", requireAuth, (req: AuthedReq, res) => {
+  try {
+    const limit = Number(req.query.limit ?? 3);
+    res.json(core.getSafeAlternatives(req.user!, req.params.id, limit));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.post("/api/cart/optimize", requireAuth, (req: AuthedReq, res) => {
+  const schema = z.object({
+    budget: z.number().positive().max(5000).optional(),
+    cuisine: z.string().max(60).optional(),
+    maxSpice: z.number().min(0).max(5).optional(),
+    applyToCart: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) return void res.status(400).json({ error: "Invalid combo optimizer parameters" });
+  try {
+    res.json(core.optimizeMealCombo(req.user!, parsed.data));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.get("/api/eval/summary", requireAuth, (_req, res) => {
+  const evalPath = resolve(process.cwd(), "eval-results.json");
+  if (!existsSync(evalPath)) {
+    return void res.status(404).json({ error: "Run npm run eval to generate eval-results.json" });
+  }
+  try {
+    const data = JSON.parse(readFileSync(evalPath, "utf8"));
+    res.json(data);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
 app.post("/api/orders/preview", requireAuth, (req: AuthedReq, res) => {
   try {
     res.json(core.previewOrder(req.user!));
@@ -521,26 +595,330 @@ app.post("/api/orders/preview", requireAuth, (req: AuthedReq, res) => {
   }
 });
 
+app.get("/api/comms/config", requireAuth, (_req, res) => {
+  res.json(getPublicCommsConfig());
+});
+
+// ---------------- Google Maps Platform APIs (Geocoding, Places, Routes) ----------------
+
+app.get("/api/maps/config", requireAuth, (_req, res) => {
+  res.json(maps.getMapsClientConfig());
+});
+
+app.get("/api/maps/geocode", requireAuth, rateLimit(60), async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return void res.status(400).json({ ok: false, error: "Valid lat and lng query parameters are required." });
+  }
+  try {
+    const out = await maps.reverseGeocodeCoords(lat, lng);
+    res.status(out.configured ? (out.ok ? 200 : 400) : 503).json(out);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.get("/api/maps/search", requireAuth, rateLimit(60), async (req, res) => {
+  const q = String(req.query.q ?? "").trim();
+  if (q.length < 2) {
+    return void res.status(400).json({ ok: false, results: [], error: "Enter at least 2 characters to search." });
+  }
+  try {
+    const out = await maps.searchGooglePlaces(q);
+    res.status(out.configured ? (out.ok ? 200 : 400) : 503).json(out);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.post("/api/maps/route", requireAuth, rateLimit(60), async (req, res) => {
+  const schema = z.object({
+    originLat: z.number().min(-90).max(90),
+    originLng: z.number().min(-180).max(180),
+    destLat: z.number().min(-90).max(90),
+    destLng: z.number().min(-180).max(180),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ ok: false, error: "Valid origin and destination GPS required." });
+  try {
+    const out = await maps.computeGoogleRoute(
+      parsed.data.originLat,
+      parsed.data.originLng,
+      parsed.data.destLat,
+      parsed.data.destLng
+    );
+    res.status(out.configured ? (out.ok ? 200 : 400) : 503).json(out);
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+// ---------------- Delivery Addresses CRUD ----------------
+
+app.get("/api/addresses", requireAuth, (req: AuthedReq, res) => {
+  res.json({ addresses: features.listAddresses(req.user!.id) });
+});
+
+app.post("/api/addresses", requireAuth, (req: AuthedReq, res) => {
+  const parsed = addressSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return void res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid address fields" });
+  }
+  try {
+    res.status(201).json({ address: features.createAddress(req.user!.id, parsed.data) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.put("/api/addresses/:id", requireAuth, (req: AuthedReq, res) => {
+  const parsed = addressSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    return void res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid address fields" });
+  }
+  try {
+    res.json({ address: features.updateAddress(req.user!.id, req.params.id, parsed.data) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.delete("/api/addresses/:id", requireAuth, (req: AuthedReq, res) => {
+  try {
+    res.json(features.deleteAddress(req.user!.id, req.params.id));
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.post("/api/addresses/:id/default", requireAuth, (req: AuthedReq, res) => {
+  try {
+    res.json({ address: features.setDefaultAddress(req.user!.id, req.params.id) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
 app.post("/api/orders", requireAuth, (req: AuthedReq, res) => {
+  const locSchema = z.object({
+    fullAddress: z.string().min(3).max(300),
+    houseNo: z.string().max(80).default(""),
+    street: z.string().max(140).default(""),
+    area: z.string().max(100).default(""),
+    city: z.string().min(1).max(60),
+    state: z.string().max(60).default("India"),
+    postalCode: z.string().max(12).default(""),
+    landmark: z.string().max(140).default(""),
+    lat: z.number().min(-90).max(90),
+    lng: z.number().min(-180).max(180),
+    accuracyM: z.number().nonnegative().nullable().optional(),
+    selectionMethod: z.enum(["GPS", "Manual", "Search"]).default("Manual"),
+    confirmed: z.boolean(),
+  });
   const schema = z.object({
     confirmationId: z.string().min(1),
     confirmedTotal: z.number().optional(),
     paymentMethod: z.enum(["UPI", "CARD", "COD", "WALLET"]).optional(),
+    addressId: z.string().max(64).optional(),
+    deliveryLocation: locSchema.optional(),
+    requireConfirmedLocation: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return void res.status(400).json({ error: "confirmationId is required" });
+  if (!parsed.success) {
+    return void res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid order request" });
+  }
   try {
     res.status(201).json(
       core.placeOrder(
         req.user!,
         parsed.data.confirmationId,
         parsed.data.confirmedTotal,
-        parsed.data.paymentMethod ?? "UPI"
+        parsed.data.paymentMethod ?? "UPI",
+        parsed.data.addressId,
+        parsed.data.deliveryLocation,
+        Boolean(parsed.data.requireConfirmedLocation)
       )
     );
   } catch (err) {
     handleError(res, err);
   }
+});
+
+// Live Location Tracking APIs
+app.get("/api/orders/:id/location", requireAuth, (req: AuthedReq, res) => {
+  try {
+    const order = core.trackOrder(req.user!, req.params.id);
+    const history = features.getOrderLocationHistory(order.orderId, 30);
+    res.json({
+      orderId: order.orderId,
+      status: order.status,
+      trackingActive: order.trackingActive,
+      etaMin: order.etaMin,
+      restLat: order.restLat,
+      restLng: order.restLng,
+      destLat: order.destLat,
+      destLng: order.destLng,
+      agentLat: order.agentLat,
+      agentLng: order.agentLng,
+      agent: order.agent,
+      history,
+    });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.post("/api/orders/:id/location", requireAuth, requireRole("delivery_agent", "admin"), (req: AuthedReq, res) => {
+  const schema = z.object({
+    lat: z.number().min(-90).max(90),
+    lng: z.number().min(-180).max(180),
+    accuracyM: z.number().nonnegative().nullable().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ error: "Valid lat/lng required" });
+  try {
+    const pt = features.recordOrderLocationForUser(
+      req.user!,
+      req.params.id,
+      parsed.data.lat,
+      parsed.data.lng,
+      parsed.data.accuracyM ?? null
+    );
+    res.status(201).json({ point: pt });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.put("/api/orders/:id/stage", requireAuth, requireRole("delivery_agent", "admin"), (req: AuthedReq, res) => {
+  const schema = z.object({ detailedStage: z.number().int().min(0).max(7) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ error: "detailedStage must be 0 to 7 (use Delivery OTP for Delivered)" });
+  try {
+    const row = getDb().prepare("SELECT agent_id, cancelled, delivery_otp_verified FROM orders WHERE order_id = ?").get(req.params.id);
+    if (!row) return void res.status(404).json({ error: "Order not found" });
+    if (Boolean(row.cancelled) || Boolean(row.delivery_otp_verified)) {
+      return void res.status(400).json({ error: "Order is already completed or cancelled." });
+    }
+    if (req.user!.role !== "admin") {
+      const ag = features.getAgentById(row.agent_id ? String(row.agent_id) : null);
+      if (!ag || ag.userId !== req.user!.id) {
+        return void res.status(403).json({ error: "Only the assigned delivery agent can update this order's status." });
+      }
+    }
+    getDb().prepare("UPDATE orders SET detailed_stage = ?, updated_at = ? WHERE order_id = ?").run(
+      parsed.data.detailedStage,
+      Date.now(),
+      req.params.id
+    );
+    const updated = getDb().prepare("SELECT * FROM orders WHERE order_id = ?").get(req.params.id)!;
+    res.json({ ok: true, orderId: String(updated.order_id), detailedStage: Number(updated.detailed_stage) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+// Customer <-> Delivery Agent In-App Messaging APIs
+app.get("/api/orders/:id/messages", requireAuth, (req: AuthedReq, res) => {
+  try {
+    res.json({ messages: features.listOrderMessages(req.user!, req.params.id) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.post("/api/orders/:id/messages", requireAuth, rateLimit(40), (req: AuthedReq, res) => {
+  const schema = z.object({ body: z.string().min(1).max(500) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ error: "Message text is required" });
+  try {
+    features.sendOrderMessage(req.user!, req.params.id, parsed.data.body);
+    res.status(201).json({ messages: features.listOrderMessages(req.user!, req.params.id) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+// ---------------- Delivery Agent Portal APIs ----------------
+
+app.get("/api/agent/orders", requireAuth, requireRole("delivery_agent", "admin"), (_req, res) => {
+  res.json({ orders: features.searchAdminOrders("", "ALL") });
+});
+
+// ---------------- Protected Admin / Developer Dashboard APIs ----------------
+
+app.get("/api/admin/overview", requireAuth, requireRole("admin"), (_req, res) => {
+  res.json({
+    overview: features.getAdminOverview(),
+    comms: getPublicCommsConfig(),
+    security: core.getSecurityStats(),
+  });
+});
+
+app.get("/api/admin/users", requireAuth, requireRole("admin"), (req, res) => {
+  res.json({
+    users: features.searchAdminUsers(String(req.query.q ?? ""), String(req.query.role ?? "")),
+  });
+});
+
+app.get("/api/admin/orders", requireAuth, requireRole("admin"), (req, res) => {
+  res.json({
+    orders: features.searchAdminOrders(String(req.query.q ?? ""), String(req.query.status ?? "ALL")),
+  });
+});
+
+app.put("/api/admin/orders/:id", requireAuth, requireRole("admin"), (req: AuthedReq, res) => {
+  const schema = z.object({
+    agentId: z.string().max(32).optional(),
+    advanceStage: z.boolean().optional(),
+    cancel: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ error: "Invalid order update" });
+  try {
+    res.json({ order: features.adminUpdateOrder(req.user!, req.params.id, parsed.data) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.get("/api/admin/agents", requireAuth, requireRole("admin"), (_req, res) => {
+  res.json({ agents: features.listAgents() });
+});
+
+app.get("/api/admin/tickets", requireAuth, requireRole("admin"), (req, res) => {
+  res.json({
+    tickets: features.searchAdminTickets(String(req.query.q ?? ""), String(req.query.status ?? "ALL")),
+  });
+});
+
+app.put("/api/admin/tickets/:tokenId", requireAuth, requireRole("admin"), (req: AuthedReq, res) => {
+  const schema = z.object({
+    status: z.enum(["OPEN", "IN_REVIEW", "RESOLVED"]),
+    adminReply: z.string().min(1).max(600),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return void res.status(400).json({ error: "Provide valid status and reply" });
+  try {
+    res.json({ ticket: features.adminReplyTicket(req.user!, req.params.tokenId, parsed.data) });
+  } catch (err) {
+    handleError(res, err);
+  }
+});
+
+app.get("/api/admin/notifications", requireAuth, requireRole("admin"), (req, res) => {
+  res.json({
+    notifications: features.searchAdminNotifications(
+      String(req.query.channel ?? "all"),
+      String(req.query.status ?? "ALL"),
+      String(req.query.q ?? "")
+    ),
+  });
+});
+
+app.get("/api/admin/audit", requireAuth, requireRole("admin"), (_req, res) => {
+  res.json({ logs: features.listAuditLogs(80) });
 });
 
 app.post("/api/orders/:id/verify-otp", requireAuth, rateLimit(20), (req: AuthedReq, res) => {
@@ -608,10 +986,16 @@ app.get("/api/orders/:id/stream", requireAuth, (req: AuthedReq, res) => {
   const push = () => {
     try {
       const fresh = core.trackOrder(req.user!, orderId);
-      const serialized = JSON.stringify(fresh);
-      if (serialized !== lastPayload) {
-        lastPayload = serialized;
-        res.write(`data: ${serialized}\n\n`);
+      const msgs = features.listOrderMessages(req.user!, orderId);
+      // Only stream live coords on every tick while OUT_FOR_DELIVERY to avoid needless DOM repaints.
+      const key =
+        fresh.status === "OUT_FOR_DELIVERY"
+          ? JSON.stringify({ s: fresh.status, a: fresh.agentLat, b: fresh.agentLng, e: fresh.etaMin, m: msgs.length })
+          : JSON.stringify({ s: fresh.status, v: fresh.deliveryOtpVerified, c: fresh.cancelled, m: msgs.length });
+      if (key !== lastPayload) {
+        lastPayload = key;
+        const payload = { ...fresh, liveMessages: msgs };
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
       }
       if (fresh.status === "DELIVERED" || fresh.status === "CANCELLED") {
         clearInterval(timer);
@@ -624,7 +1008,7 @@ app.get("/api/orders/:id/stream", requireAuth, (req: AuthedReq, res) => {
   };
 
   push();
-  const timer = setInterval(push, 2000);
+  const timer = setInterval(push, 4000);
   req.on("close", () => clearInterval(timer));
 });
 
@@ -836,9 +1220,14 @@ app.get("*", (_req, res) => {
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "127.0.0.1";
 
-app.listen(PORT, HOST, () => {
-  const stats = core.getSecurityStats();
-  console.log(
-    `Twiggy Genie server ready at http://${HOST}:${PORT} (${stats.restCount} restaurants, ${stats.dishCount} dishes, ${stats.byKind.INJECTION_BLOCKED ?? 0} prompt injections quarantined)`
-  );
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, HOST, () => {
+    const stats = core.getSecurityStats();
+    console.log(
+      `Twiggy Genie server ready at http://${HOST}:${PORT} (${stats.restCount} restaurants, ${stats.dishCount} dishes, ${stats.byKind.INJECTION_BLOCKED ?? 0} prompt injections quarantined)`
+    );
+  });
+}
+
+export { app };
+export default app;
