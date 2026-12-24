@@ -101,32 +101,54 @@ async function trySendRealEmail(input: {
   to: string;
   subject: string;
   body: string;
+  html?: string;
 }): Promise<{ status: DeliveryStatus; providerRef: string; errorDetail: string }> {
-  const from = process.env.EMAIL_FROM || "orders@twiggy-genie.local";
-  if (process.env.RESEND_API_KEY) {
+  const hasResend = Boolean(process.env.RESEND_API_KEY?.trim());
+  const from = (
+    process.env.EMAIL_FROM?.trim() ||
+    (hasResend ? "Twiggy Genie <onboarding@resend.dev>" : "orders@twiggy-genie.local")
+  );
+  if (hasResend) {
     try {
+      const payload: Record<string, unknown> = {
+        from,
+        to: [input.to],
+        subject: input.subject,
+        text: input.body,
+      };
+      if (input.html) payload.html = input.html;
       const resp = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+          Authorization: `Bearer ${process.env.RESEND_API_KEY!.trim()}`,
           "Content-Type": "application/json",
         },
         signal: AbortSignal.timeout(8_000),
-        body: JSON.stringify({ from, to: [input.to], subject: input.subject, text: input.body }),
+        body: JSON.stringify(payload),
       });
-      if (!resp.ok) return { status: "FAILED", providerRef: "", errorDetail: `Resend HTTP ${resp.status}` };
+      if (!resp.ok) {
+        const errJson: any = await resp.json().catch(() => ({}));
+        const reason = String(errJson?.message || "").slice(0, 120);
+        return {
+          status: "FAILED",
+          providerRef: "",
+          errorDetail: `Resend HTTP ${resp.status}${reason ? `: ${reason}` : ""}`,
+        };
+      }
       const json: any = await resp.json().catch(() => ({}));
       return { status: "SENT_RESEND", providerRef: String(json?.id || ""), errorDetail: "" };
     } catch {
       return { status: "FAILED", providerRef: "", errorDetail: "Resend network timeout" };
     }
   }
-  if (process.env.SENDGRID_API_KEY) {
+  if (process.env.SENDGRID_API_KEY?.trim()) {
     try {
+      const content: Array<{ type: string; value: string }> = [{ type: "text/plain", value: input.body }];
+      if (input.html) content.push({ type: "text/html", value: input.html });
       const resp = await fetch("https://api.sendgrid.com/v3/mail/send", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${process.env.SENDGRID_API_KEY}`,
+          Authorization: `Bearer ${process.env.SENDGRID_API_KEY!.trim()}`,
           "Content-Type": "application/json",
         },
         signal: AbortSignal.timeout(8_000),
@@ -134,10 +156,17 @@ async function trySendRealEmail(input: {
           personalizations: [{ to: [{ email: input.to }] }],
           from: { email: from },
           subject: input.subject,
-          content: [{ type: "text/plain", value: input.body }],
+          content,
         }),
       });
-      if (!resp.ok) return { status: "FAILED", providerRef: "", errorDetail: `SendGrid HTTP ${resp.status}` };
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => "");
+        return {
+          status: "FAILED",
+          providerRef: "",
+          errorDetail: `SendGrid HTTP ${resp.status}${errText ? `: ${errText.slice(0, 100)}` : ""}`,
+        };
+      }
       return {
         status: "SENT_SENDGRID",
         providerRef: resp.headers.get("x-message-id") || "",
@@ -380,6 +409,92 @@ export function issueLoginOtp(emailRaw: string): { otp: string; expiresAt: numbe
     )
     .run(email, hash, salt, expiresAt, now);
   return { otp, expiresAt };
+}
+
+/**
+ * Generates a login OTP and dispatches it via Resend or SendGrid when configured.
+ * Logs delivery status to `notifications` when an account with that email exists.
+ * Never returns a raw OTP when a real email provider succeeded.
+ */
+export async function sendLoginOtpEmail(emailRaw: string): Promise<{
+  otp: string;
+  expiresAt: number;
+  emailMasked: string;
+  deliveryStatus: DeliveryStatus;
+  provider: "resend" | "sendgrid" | "sandbox";
+  providerRef: string;
+  errorDetail: string;
+}> {
+  const email = emailRaw.trim().toLowerCase();
+  const { otp, expiresAt } = issueLoginOtp(email);
+  const emailMasked = maskEmail(email);
+  const subject = `${otp} is your Twiggy Genie Login OTP`;
+  const textBody = [
+    `Your Twiggy Genie 6-digit login OTP is: ${otp}`,
+    "",
+    "This code expires in 5 minutes.",
+    "Do not share this OTP with anyone. If you did not request this, you can safely ignore this email.",
+  ].join("\n");
+  const htmlBody = `
+    <div style="font-family:Inter,Segoe UI,Arial,sans-serif;max-width:460px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:14px;background:#ffffff;">
+      <h2 style="margin:0 0 8px;color:#e23744;">twiggy genie</h2>
+      <p style="margin:0 0 16px;color:#374151;font-size:14px;">Use the 6-digit verification code below to sign in to your account:</p>
+      <div style="font-size:32px;font-weight:800;letter-spacing:8px;text-align:center;padding:14px 18px;border-radius:10px;background:#fef2f2;color:#b91c1c;border:1px dashed #fca5a5;">${otp}</div>
+      <p style="margin:16px 0 0;color:#6b7280;font-size:12px;">This code expires in <strong>5 minutes</strong>. Never share it with anyone.</p>
+    </div>
+  `.trim();
+
+  const delivery = await trySendRealEmail({ to: email, subject, body: textBody, html: htmlBody });
+  const provider: "resend" | "sendgrid" | "sandbox" =
+    delivery.status === "SENT_RESEND"
+      ? "resend"
+      : delivery.status === "SENT_SENDGRID"
+        ? "sendgrid"
+        : process.env.RESEND_API_KEY?.trim()
+          ? "resend"
+          : process.env.SENDGRID_API_KEY?.trim()
+            ? "sendgrid"
+            : "sandbox";
+
+  // Clear unsendable OTP row if a configured provider rejected the email
+  if (delivery.status === "FAILED") {
+    getDb().prepare("DELETE FROM login_otps WHERE email = ?").run(email);
+  }
+
+  // Record audit log for existing users (never log plaintext OTP inside notification body)
+  try {
+    const db = getDb();
+    const userRow = db.prepare("SELECT id FROM users WHERE LOWER(email) = ?").get(email) as { id?: string } | undefined;
+    if (userRow?.id) {
+      db.prepare(
+        `INSERT INTO notifications
+          (id, user_id, channel, recipient_masked, subject, body, kind, order_id, delivery_status, provider_ref, error_detail, created_at, read_flag)
+         VALUES (?, ?, 'email', ?, ?, ?, 'LOGIN_OTP', NULL, ?, ?, ?, ?, 0)`
+      ).run(
+        randomUUID(),
+        userRow.id,
+        emailMasked,
+        "Twiggy Genie Login OTP",
+        "A 6-digit login verification code was requested for this email.",
+        delivery.status,
+        delivery.providerRef,
+        delivery.errorDetail,
+        Date.now()
+      );
+    }
+  } catch {
+    // ignore logging failure
+  }
+
+  return {
+    otp,
+    expiresAt,
+    emailMasked,
+    deliveryStatus: delivery.status,
+    provider,
+    providerRef: delivery.providerRef,
+    errorDetail: delivery.errorDetail,
+  };
 }
 
 export function consumeLoginOtp(emailRaw: string, otp: string): boolean {

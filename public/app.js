@@ -858,7 +858,7 @@ async function handleLogout() {
 // ---------------- Auth Screen (Clean Light Theme) ----------------
 let authMode = "demo"; // demo | otp | login | signup
 const authForm = {
-  name: "", email: "", password: "", phone: "", otp: "", otpHint: "",
+  name: "", email: "", password: "", phone: "", otp: "", otpHint: "", otpDemoCode: "", otpStatusKind: "", otpSending: false,
   city: "Bengaluru", diet: "veg", allergens: ["peanut"], budget: 500, address: "",
   notifyChannels: ["sms", "email", "whatsapp"],
 };
@@ -867,13 +867,43 @@ function renderAuthScreen() {
   const toggleArr = (arr, item) => arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item];
 
   const requestLoginOtp = async () => {
+    const email = String(authForm.email || "").trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      toast("Please enter a valid email address first.", "error");
+      return;
+    }
+    if (authForm.otpSending) return;
+    authForm.otpSending = true;
+    authForm.otpHint = "Sending OTP...";
+    authForm.otpStatusKind = "info";
+    authForm.otpDemoCode = "";
+    render();
     try {
-      const res = await api("/api/auth/otp/request", { method: "POST", body: { email: authForm.email } });
-      authForm.otpHint = res.demoOtp ? `Sandbox OTP: ${res.demoOtp}` : "Check your email/SMS!";
-      toast(res.demoOtp ? `Demo OTP generated: ${res.demoOtp}` : "OTP sent!");
-      render();
+      const res = await api("/api/auth/otp/request", { method: "POST", body: { email } });
+      if (res.sent) {
+        authForm.otpDemoCode = "";
+        authForm.otpStatusKind = "sent";
+        authForm.otpHint = res.message || `6-digit OTP sent to ${res.emailMasked || email}. Check your inbox & spam folder.`;
+        toast("OTP sent to your email!");
+      } else if (res.demoOtp) {
+        authForm.otpDemoCode = String(res.demoOtp);
+        authForm.otpStatusKind = "sandbox";
+        authForm.otpHint = `Sandbox mode (no email API key in .env) — Demo OTP: ${res.demoOtp}`;
+        toast(`No email key configured — Sandbox OTP: ${res.demoOtp}`, "warn");
+      } else {
+        authForm.otpDemoCode = "";
+        authForm.otpStatusKind = "error";
+        authForm.otpHint = res.message || "OTP could not be sent.";
+        toast(authForm.otpHint, "error");
+      }
     } catch (err) {
-      toast(err.message, "error");
+      authForm.otpDemoCode = "";
+      authForm.otpStatusKind = "error";
+      authForm.otpHint = err.message || "Failed to send OTP.";
+      toast(authForm.otpHint, "error");
+    } finally {
+      authForm.otpSending = false;
+      render();
     }
   };
 
@@ -961,10 +991,42 @@ function renderAuthScreen() {
         authMode === "otp" && h("div", { class: "field" }, [
           h("div", { class: "row-between", style: "margin-bottom:5px;" }, [
             h("label", { style: "margin:0;", text: "6-Digit Login OTP" }),
-            h("button", { type: "button", class: "btn btn-ghost btn-sm", text: "Send OTP", onClick: requestLoginOtp }),
+            h("button", {
+              type: "button",
+              class: "btn btn-ghost btn-sm",
+              disabled: authForm.otpSending,
+              text: authForm.otpSending ? "Sending..." : (authForm.otpHint ? "Resend OTP" : "Send OTP"),
+              onClick: requestLoginOtp,
+            }),
           ]),
-          h("input", { class: "input mono", required: true, maxlength: 6, placeholder: "123456", value: authForm.otp, onInput: (e) => { authForm.otp = e.target.value; } }),
-          authForm.otpHint && h("div", { class: "pill pill-amber mt-8", text: authForm.otpHint }),
+          h("input", {
+            class: "input mono",
+            required: true,
+            maxlength: 6,
+            inputmode: "numeric",
+            pattern: "\\d{6}",
+            placeholder: "123456",
+            value: authForm.otp,
+            onInput: (e) => { authForm.otp = e.target.value.replace(/\D/g, "").slice(0, 6); },
+          }),
+          authForm.otpHint && h("div", {
+            class: `mt-8 ${authForm.otpStatusKind === "sent" ? "pill pill-green" : authForm.otpStatusKind === "error" ? "pill pill-brand" : "pill pill-amber"}`,
+            style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;line-height:1.35;padding:7px 10px;border-radius:10px;",
+          }, [
+            h("span", { text: authForm.otpHint }),
+            authForm.otpDemoCode && h("button", {
+              type: "button",
+              class: "btn btn-green btn-sm",
+              style: "padding:2px 8px;font-size:0.72rem;",
+              text: "Fill OTP",
+              onClick: () => { authForm.otp = authForm.otpDemoCode; render(); },
+            }),
+          ]),
+          authForm.otpStatusKind === "sandbox" && h("div", {
+            class: "muted",
+            style: "font-size:0.74rem;margin-top:5px;",
+            text: "Tip: Add RESEND_API_KEY (or SENDGRID_API_KEY) in .env and restart to deliver real OTP emails to your inbox.",
+          }),
         ]),
         (authMode === "login" || authMode === "signup") && h("div", { class: "field" }, [
           h("label", { text: authMode === "signup" ? "Create Password (min 8 chars)" : "Password" }),

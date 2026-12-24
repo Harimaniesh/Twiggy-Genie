@@ -829,3 +829,52 @@ test("remote Streamable HTTP /mcp endpoint works end-to-end with Bearer token au
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
+
+test("sendLoginOtpEmail delivers via Resend when configured, handles failure cleanly, and supports sandbox mode", async () => {
+  const { sendLoginOtpEmail, consumeLoginOtp } = await import("./comms.js");
+  const prevResend = process.env.RESEND_API_KEY;
+  const prevSendGrid = process.env.SENDGRID_API_KEY;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    delete process.env.RESEND_API_KEY;
+    delete process.env.SENDGRID_API_KEY;
+
+    // 1. Sandbox mode (no API key)
+    const sb = await sendLoginOtpEmail("otp-sandbox@example.com");
+    assert.equal(sb.deliveryStatus, "SIMULATED_LOCAL");
+    assert.equal(sb.provider, "sandbox");
+    assert.equal(consumeLoginOtp("otp-sandbox@example.com", sb.otp), true);
+
+    // 2. Real Resend delivery (mocked fetch verifies payload & headers)
+    process.env.RESEND_API_KEY = "re_test_key_123";
+    let sentPayload: any = null;
+    globalThis.fetch = (async (_url: any, init: any) => {
+      sentPayload = { headers: init?.headers, body: JSON.parse(String(init?.body || "{}")) };
+      return new Response(JSON.stringify({ id: "email_test_001" }), { status: 200 });
+    }) as typeof fetch;
+
+    const okRes = await sendLoginOtpEmail("otp-real@example.com");
+    assert.equal(okRes.deliveryStatus, "SENT_RESEND");
+    assert.equal(okRes.provider, "resend");
+    assert.equal(okRes.providerRef, "email_test_001");
+    assert.equal(sentPayload.headers.Authorization, "Bearer re_test_key_123");
+    assert.deepEqual(sentPayload.body.to, ["otp-real@example.com"]);
+    assert.ok(String(sentPayload.body.html).includes(okRes.otp));
+    assert.equal(consumeLoginOtp("otp-real@example.com", okRes.otp), true);
+
+    // 3. Provider failure returns FAILED and deletes unsendable OTP row
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ message: "Domain not verified" }), { status: 403 })) as typeof fetch;
+    const failRes = await sendLoginOtpEmail("otp-fail@example.com");
+    assert.equal(failRes.deliveryStatus, "FAILED");
+    assert.ok(failRes.errorDetail.includes("403"));
+    assert.equal(consumeLoginOtp("otp-fail@example.com", failRes.otp), false);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevResend === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = prevResend;
+    if (prevSendGrid === undefined) delete process.env.SENDGRID_API_KEY;
+    else process.env.SENDGRID_API_KEY = prevSendGrid;
+  }
+});

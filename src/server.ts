@@ -2,6 +2,16 @@ import express, { type Request, type Response, type NextFunction } from "express
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
+// Load local .env automatically (Node 24 built-in) before reading secrets / DB paths.
+const envFilePath = resolve(process.cwd(), ".env");
+if (existsSync(envFilePath) && typeof (process as any).loadEnvFile === "function") {
+  try {
+    (process as any).loadEnvFile(envFilePath);
+  } catch {
+    // ignore malformed optional .env entries
+  }
+}
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as core from "./core.js";
@@ -14,10 +24,10 @@ import {
   createSupportTicket,
   dispatchNotifications,
   getPublicCommsConfig,
-  issueLoginOtp,
   listNotifications,
   listSupportTickets,
   markAllNotificationsRead,
+  sendLoginOtpEmail,
 } from "./comms.js";
 import * as features from "./features.js";
 import * as maps from "./maps.js";
@@ -375,8 +385,9 @@ app.post("/api/auth/login", rateLimit(30), (req, res) => {
   }
 });
 
-// Simple Zomato/Swiggy-style Login OTP flow (sandboxed preview returned explicitly for local demo)
-app.post("/api/auth/otp/request", rateLimit(15), (req, res) => {
+// Zomato/Swiggy-style Login OTP flow: sends real email via Resend/SendGrid when configured.
+// Never pretends an email was sent when no provider is configured or when delivery fails.
+app.post("/api/auth/otp/request", rateLimit(15), async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   if (!verifyCsrf(req)) {
     return void res.status(403).json({ error: "Invalid or missing CSRF token" });
@@ -384,13 +395,55 @@ app.post("/api/auth/otp/request", rateLimit(15), (req, res) => {
   const schema = z.object({ email: z.string().email() });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return void res.status(400).json({ error: "Please enter a valid email address" });
-  const issued = issueLoginOtp(parsed.data.email);
-  return void res.json({
-    ok: true,
-    message: "6-digit login OTP generated (sandbox demo mode).",
-    demoOtp: IS_PROD ? undefined : issued.otp,
-    expiresAt: new Date(issued.expiresAt).toISOString(),
-  });
+  try {
+    const result = await sendLoginOtpEmail(parsed.data.email);
+
+    if (result.deliveryStatus === "SENT_RESEND" || result.deliveryStatus === "SENT_SENDGRID") {
+      return void res.json({
+        ok: true,
+        sent: true,
+        provider: result.provider,
+        deliveryStatus: result.deliveryStatus,
+        emailMasked: result.emailMasked,
+        message: `6-digit OTP sent to ${result.emailMasked}. Check your inbox and spam folder.`,
+        expiresAt: new Date(result.expiresAt).toISOString(),
+      });
+    }
+
+    if (result.deliveryStatus === "FAILED") {
+      return void res.status(502).json({
+        ok: false,
+        sent: false,
+        provider: result.provider,
+        deliveryStatus: result.deliveryStatus,
+        error: `Could not send OTP email (${result.errorDetail || "provider error"}). Check RESEND_API_KEY / SENDGRID_API_KEY and EMAIL_FROM in .env.`,
+      });
+    }
+
+    // No email provider configured
+    if (IS_PROD) {
+      return void res.status(503).json({
+        ok: false,
+        sent: false,
+        provider: "sandbox",
+        deliveryStatus: "SIMULATED_LOCAL",
+        error: "Email OTP provider is not configured on this server (set RESEND_API_KEY or SENDGRID_API_KEY). Use Log In, Sign Up, or Quick Start.",
+      });
+    }
+
+    return void res.json({
+      ok: true,
+      sent: false,
+      provider: "sandbox",
+      deliveryStatus: "SIMULATED_LOCAL",
+      emailMasked: result.emailMasked,
+      message: "No email provider configured in .env — running in local sandbox mode. Use the demo OTP below or add RESEND_API_KEY / SENDGRID_API_KEY to send real emails.",
+      demoOtp: result.otp,
+      expiresAt: new Date(result.expiresAt).toISOString(),
+    });
+  } catch (err) {
+    return handleError(res, err);
+  }
 });
 
 app.post("/api/auth/otp/verify", rateLimit(20), (req, res) => {
