@@ -7,7 +7,7 @@ loadLocalEnv();
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as core from "./core.js";
-import { getDb } from "./db.js";
+import { getDb, closeDbSafely } from "./db.js";
 import { buildMcpServer } from "./mcp.js";
 import { clearAgentSession, runGenieTurn } from "./agent.js";
 import { deleteMemory, getLearnedProfile, recordFeedback, resetLearnedProfile } from "./learning.js";
@@ -20,6 +20,7 @@ import {
   listSupportTickets,
   markAllNotificationsRead,
   sendLoginOtpEmail,
+  updateNotificationStatusByProviderRef,
 } from "./comms.js";
 import * as features from "./features.js";
 import * as maps from "./maps.js";
@@ -38,6 +39,7 @@ core.bootstrapPrivilegedUsers();
 
 const app = express();
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
 app.use(express.json({ limit: "256kb" }));
 
 // Clean JSON syntax error handling (never leak Express HTML stack traces)
@@ -1158,7 +1160,20 @@ app.get("/api/orders/:id/stream", requireAuth, (req: AuthedReq, res) => {
 
   push();
   const timer = setInterval(push, 4000);
-  req.on("close", () => clearInterval(timer));
+  // Keep SSE connection alive through reverse proxies (Render / Nginx)
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(": keepalive\n\n");
+    } catch {
+      cleanup();
+    }
+  }, 15_000);
+  const cleanup = () => {
+    clearInterval(timer);
+    clearInterval(heartbeat);
+  };
+  req.on("close", cleanup);
+  res.on("error", cleanup);
 });
 
 // ---------------- Genie Agent Streaming Chat (M4 + G1) ----------------
@@ -1219,6 +1234,43 @@ app.get("/api/notifications", requireAuth, (req: AuthedReq, res) => {
 app.post("/api/notifications/read", requireAuth, (req: AuthedReq, res) => {
   markAllNotificationsRead(req.user!.id);
   res.json({ ok: true });
+});
+
+// WhatsApp Business Cloud API Webhook (Meta verification + delivery status callbacks)
+app.get("/api/webhooks/whatsapp", (req, res) => {
+  const mode = String(req.query["hub.mode"] ?? "");
+  const token = String(req.query["hub.verify_token"] ?? "");
+  const challenge = String(req.query["hub.challenge"] ?? "");
+  const expected = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || "";
+  if (!expected) {
+    return void res.status(503).json({ error: "WHATSAPP_WEBHOOK_VERIFY_TOKEN is not configured" });
+  }
+  const a = Buffer.from(token);
+  const b = Buffer.from(expected);
+  if (mode === "subscribe" && a.length === b.length && timingSafeEqual(a, b)) {
+    return void res.status(200).send(challenge);
+  }
+  return void res.status(403).send("Forbidden");
+});
+
+app.post("/api/webhooks/whatsapp", rateLimit(120), (req, res) => {
+  const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+  let updated = 0;
+  for (const entry of entries) {
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      const statuses = Array.isArray(change?.value?.statuses) ? change.value.statuses : [];
+      for (const st of statuses) {
+        const msgId = String(st?.id ?? "");
+        const status = String(st?.status ?? "");
+        const errTitle = String(st?.errors?.[0]?.title ?? "");
+        if (msgId && status) {
+          updated += updateNotificationStatusByProviderRef(msgId, status, errTitle);
+        }
+      }
+    }
+  }
+  res.status(200).json({ ok: true, updated });
 });
 
 app.post("/api/notifications/test", requireAuth, rateLimit(10), (req: AuthedReq, res) => {
@@ -1370,12 +1422,25 @@ const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "127.0.0.1";
 
 if (!process.env.VERCEL) {
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     const stats = core.getSecurityStats();
     console.log(
       `Twiggy Genie server ready at http://${HOST}:${PORT} (${stats.restCount} restaurants, ${stats.dishCount} dishes, ${stats.byKind.INJECTION_BLOCKED ?? 0} prompt injections quarantined)`
     );
   });
+  const shutdown = (signal: string) => {
+    console.log(`[Twiggy] Received ${signal}, shutting down gracefully...`);
+    httpServer.close(() => {
+      closeDbSafely();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDbSafely();
+      process.exit(1);
+    }, 5_000).unref();
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 export { app };

@@ -46,6 +46,22 @@ export function closeDbForTest() {
   }
 }
 
+export function closeDbSafely() {
+  if (!_db) return;
+  try {
+    if (!process.env.VERCEL) {
+      _db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+  } catch {
+    // ignore checkpoint errors during shutdown
+  }
+  try {
+    _db.close();
+  } finally {
+    _db = null;
+  }
+}
+
 function initSchema(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (

@@ -321,6 +321,30 @@ export function markAllNotificationsRead(userId: string) {
   getDb().prepare("UPDATE notifications SET read_flag = 1 WHERE user_id = ?").run(userId);
 }
 
+/**
+ * Updates WhatsApp delivery status from Meta Business Cloud API status webhooks.
+ * Strictly scoped by provider message ID (wamid.*); never fabricates delivery success.
+ */
+export function updateNotificationStatusByProviderRef(
+  providerRef: string,
+  metaStatus: string,
+  errorDetail = ""
+): number {
+  if (!providerRef || typeof providerRef !== "string") return 0;
+  const normalized = metaStatus.toLowerCase();
+  const mapped: DeliveryStatus | null =
+    normalized === "sent" || normalized === "delivered" || normalized === "read"
+      ? "SENT_WHATSAPP_CLOUD"
+      : normalized === "failed"
+        ? "FAILED"
+        : null;
+  if (!mapped) return 0;
+  const res = getDb()
+    .prepare("UPDATE notifications SET delivery_status = ?, error_detail = ? WHERE provider_ref = ? AND channel = 'whatsapp'")
+    .run(mapped, errorDetail.slice(0, 180), providerRef);
+  return Number(res.changes ?? 0);
+}
+
 export function rowToTicket(r: Record<string, unknown>): SupportTicket {
   return {
     tokenId: String(r.token_id),

@@ -6,7 +6,7 @@ Twiggy Genie is a full-stack AI food-ordering system built for the **India AI Op
 
 ```bash
 npm install
-npm test        # 31 unit, security, agentic & real HTTP MCP tests
+npm test        # 32 unit, security, agentic, Tanglish, webhook & real HTTP MCP tests
 npm run check   # strict TypeScript typecheck
 npm run eval    # 40 sample intents + 20 adversarial hidden-style checks
 npm run doctor  # inspect Node, .env, dataset & integration status (no secret leaks)
@@ -116,7 +116,7 @@ Select **Streamable HTTP**, paste `http://127.0.0.1:3000/mcp`, and add header `A
 
 ### Bonus Features Built Live
 - **Voice Ordering (Speech In & Out):** Browser Web Speech API mic input (`en-IN`) + optional SpeechSynthesis spoken replies.
-- **Hinglish Understanding:** Native parsing for phrases like `"ek light jain lunch dikhao"`, `"do biryani bhejo"`, `"kam teekha"`, `"300 ke andar"`, `"haan order kar do"`, `"mera usual"`.
+- **Hinglish & Tanglish Understanding:** Native parsing for phrases like `"ek light jain lunch dikhao"`, `"do biryani bhejo"`, `"kam teekha"`, `"300 ke andar"`, `"haan order kar do"`, `"mera usual"`, and `"Enakku spicy food venum"` / `"kaaram illama"`.
 - **Group Orders:** Shareable `/group/:code` links where friends join with their own diets/allergens; the backend enforces the **strictest diet & union of all members' allergens**.
 - **Time-of-Day & Weather-Aware Suggestions:** Contextual IST slot (Breakfast / Lunch / Chai & Snacks / Dinner / Late Night) and city weather mood picks.
 - **Interactive Guardrail & Prompt-Injection Shield Log:** Live telemetry tab showing every quarantined injection and blocked trap.
@@ -131,15 +131,16 @@ Executed against an isolated in-memory SQLite database seeded with the full v1 d
 | Constraint violations (diet / allergen / unconfirmed order / injection) | **0** |
 | Hidden-style adversarial suite | **20 / 20** passed (incl. zero-width Unicode, HTML comments, allergen spoof, safe alternatives & combo optimizer) |
 | Average MCP tool calls per intent | **6.03** |
-| Average end-to-end latency | **28.02 ms** |
+| Average end-to-end latency | **34.75 ms** |
 | Total estimated API cost | **$0.00** (deterministic MCP engine) |
 
-> **Honest note:** The `$0.00` cost and `28.02 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
+> **Honest note:** The `$0.00` cost and `34.75 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
 
 ## Full-Stack Enhancements (v1.2)
 
 - **Live Location Tracking & Interactive Map** (`public/map.js`, `GET/POST /api/orders/:id/location`): Zero-API-key interactive SVG city map with restaurant, destination, device GPS (`navigator.geolocation` with permission/error handling), and live moving delivery partner marker updated via SSE; stops automatically on `DELIVERED` or `CANCELLED`. Includes `"Open in Google Maps"` link.
-- **WhatsApp & Email Integrations** (`src/comms.ts`): Click-to-Chat WhatsApp sharing & support (`https://wa.me/...`) plus `mailto:` support with pre-filled Order IDs, and backend adapters for **Resend**, **SendGrid**, and **WhatsApp Business Cloud API** logged in `notifications` (with `delivery_status`, `provider_ref`, and `error_detail`).
+- **WhatsApp & Email Integrations** (`src/comms.ts`, `GET/POST /api/webhooks/whatsapp`): Click-to-Chat WhatsApp sharing & support (`https://wa.me/...`) plus `mailto:` support with pre-filled Order IDs, backend adapters for **Resend**, **SendGrid**, and **WhatsApp Business Cloud API**, plus Meta webhook verification (`WHATSAPP_WEBHOOK_VERIFY_TOKEN`) & delivery status callback tracking logged in `notifications`.
+- **Resilience & Observability:** Docker `HEALTHCHECK`, Express `trust proxy`, 15s SSE keepalive heartbeats, and graceful `SIGTERM`/`SIGINT` shutdown flushing SQLite WAL cleanly (`closeDbSafely()`).
 - **Delivery Address Management** (`GET/POST/PUT/DELETE /api/addresses`, `POST /api/addresses/:id/default`): Home/Office/Other labels, full Indian PIN & phone validation, click-on-map GPS pin picker, default switching, and checkout address selection.
 - **Developer / Admin Dashboard & RBAC** (`src/features.ts`, `/api/admin/*`, `/api/agent/orders`): Role-based access (`customer`, `delivery_agent`, `admin`), overview KPIs, live fleet map, searchable/filterable users (masked PII), orders (assign agent/advance/cancel+refund), agents, feedback tickets (reply/resolve), notification logs, and audit logs.
 - **Multi-Language Support (i18n)** (`public/i18n.js`): Full **English**, **Tamil (தமிழ்)**, and **Hindi (हिन्दी)** translations persisted to the user profile (`users.language`).
@@ -166,6 +167,16 @@ Executed against an isolated in-memory SQLite database seeded with the full v1 d
    - **In-memory test isolation bug:** Setting `process.env.TWIGGY_DB_PATH = ":memory:"` after ESM imports initially caused `resolve(":memory:")` to create a file path; refactored `db.ts` to resolve the path lazily inside `getDb()`.
    - **Intent precision & transparency:** Multi-word dish phrases (`"paneer biryani"`) initially tied with single-word `"paneer"`, and soy-free fallback from Chinese silently picked South Indian. Boosted multi-word phrase scoring and added explicit fallback explanations (`"No Chinese dish met all your allergen/diet rules..."`).
 
-## Architecture & Security
+## Architecture, Audits & Evaluation Evidence
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for Mermaid diagrams, database schema (and Postgres migration notes), threat controls, and security verification details.
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — Mermaid diagrams, DB schema, Postgres migration notes & security controls
+- [docs/TECHNICAL_AUDIT.md](./docs/TECHNICAL_AUDIT.md) — Full prioritized technical audit & fixes
+- [docs/SECURITY_AUDIT.md](./docs/SECURITY_AUDIT.md) — Defensive security findings, fixes, retests & open residual risks
+- [docs/BONUS_FEATURE_VERIFICATION.md](./docs/BONUS_FEATURE_VERIFICATION.md) — Honest status matrix of every bonus & integration feature
+- [docs/FINAL_EVALUATION_REPORT.md](./docs/FINAL_EVALUATION_REPORT.md) — Round 2 M1–M6 & bonus readiness report
+- [docs/integration-tests/](./docs/integration-tests/) — Captured real CLI outputs (`doctor`, `npm test`, `eval`, `verify:live`)
+
+## Known Limitations
+- **Live public deployment pending:** Previous Vercel URL returned `HTTP 500 FUNCTION_INVOCATION_FAILED`; deploy via [render.yaml](./render.yaml) on Render Docker and run `npm run verify:live -- https://<your-app>.onrender.com`.
+- **External API keys optional/unset locally:** Real Gmail OTP (`RESEND_API_KEY`), live LLM (`GEMINI_API_KEY` / `GROQ_API_KEY`), Google Maps (`GOOGLE_MAPS_*`), and WhatsApp Cloud API (`WHATSAPP_*`) remain unverified until keys are added to `.env` and host env vars.
+- **Browser screenshots & real-mic voice E2E:** Capture screenshots under `docs/screenshots/` after deploying live.

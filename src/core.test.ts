@@ -1138,3 +1138,57 @@ test("agentic workflow: multi-qty budget cap, named swap, memoization, and negat
     globalThis.fetch = prevFetch;
   }
 });
+
+test("Phase 6 prompts (incl. Tanglish 'Enakku spicy food venum' & 'Place my order') and WhatsApp webhook verification", async () => {
+  const { updateNotificationStatusByProviderRef } = await import("./comms.js");
+  const { getDb } = await import("./db.js");
+
+  // 1. Tanglish spicy request + multi-turn edits + "Place my order"
+  const u = mkUser({ diet: "veg", allergens: ["peanuts"], city: "Bengaluru", budget: 500 });
+  const t1 = await runGenieTurn(u, "Enakku spicy food venum", { forceDeterministic: true });
+  assert.ok(t1.cart.items.length >= 1, "Should select a safe spicy veg dish");
+  assert.equal(t1.meta.placedOrderId, null, "Must preview before ordering");
+
+  const t2 = await runGenieTurn(u, "Make it two", { forceDeterministic: true });
+  assert.equal(t2.cart.items[0].qty, 2);
+
+  const t3 = await runGenieTurn(u, "Add one more", { forceDeterministic: true });
+  assert.equal(t3.cart.items[0].qty, 3);
+
+  const t4 = await runGenieTurn(u, "Place my order", { forceDeterministic: true });
+  assert.ok(t4.meta.placedOrderId, "Explicit 'Place my order' after preview must succeed");
+
+  // 2. WhatsApp webhook status update & Meta challenge verification
+  const db = getDb();
+  const notifId = "wa-notif-test-1";
+  db.prepare(
+    `INSERT INTO notifications
+      (id, user_id, channel, recipient_masked, subject, body, kind, order_id, delivery_status, provider_ref, error_detail, created_at, read_flag)
+     VALUES (?, ?, 'whatsapp', '******3210', 'Order Confirmed', 'Body', 'DELIVERY_OTP', NULL, 'SIMULATED_LOCAL', 'wamid.test123', '', ?, 0)`
+  ).run(notifId, u.id, Date.now());
+
+  assert.equal(updateNotificationStatusByProviderRef("wamid.test123", "delivered"), 1);
+  const updated = db.prepare("SELECT delivery_status FROM notifications WHERE id = ?").get(notifId) as any;
+  assert.equal(updated.delivery_status, "SENT_WHATSAPP_CLOUD");
+
+  const prevToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
+  process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = "verify-secret-42";
+  const { app } = await import("./server.js");
+  const srv = await new Promise<import("node:http").Server>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const addr = srv.address() as import("node:net").AddressInfo;
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    const bad = await fetch(`${base}/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=12345`);
+    assert.equal(bad.status, 403);
+    const good = await fetch(`${base}/api/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-secret-42&hub.challenge=98765`);
+    assert.equal(good.status, 200);
+    assert.equal(await good.text(), "98765");
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (prevToken === undefined) delete process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
+    else process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = prevToken;
+  }
+});

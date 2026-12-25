@@ -284,9 +284,9 @@ function parseIntent(rawText: string): ParsedIntent {
   // Spice extraction
   let minSpice: number | null = null;
   let maxSpice: number | null = null;
-  if (/\b(less spicy|not spicy|mild|light|kam teekha|kam tikha|no spice|bland|gentle)\b/.test(lower)) {
+  if (/\b(less spicy|not spicy|mild|light|kam teekha|kam tikha|no spice|bland|gentle|kaaram illama|karam illama|kammi kaaram)\b/.test(lower)) {
     maxSpice = 2;
-  } else if (/\b(spicy|teekha|tikha|hot|fiery|masaledar|extra spicy|mirchi)\b/.test(lower)) {
+  } else if (/\b(spicy|teekha|tikha|hot|fiery|masaledar|extra spicy|mirchi|kaaram|karam)\b/.test(lower)) {
     minSpice = 3;
   }
 
@@ -354,7 +354,7 @@ function parseIntent(rawText: string): ParsedIntent {
   if (/\btrack\b|\bwhere is my order\b|\border status\b|\bkahan hai\b/.test(lower)) {
     return { ...base(), action: "track_order" };
   }
-  if (/^(yes|yeah|yep|yup|haan|ha|confirm|approve|go ahead|place it|place order|place the order|proceed|book it|order kar do|kar do|ok|sure|confirm order)\b/.test(lower) || (confirmedTotal !== null && /\b(yes|confirm|haan|approve|ok)\b/.test(lower))) {
+  if (/^(yes|yeah|yep|yup|haan|ha|confirm|approve|go ahead|place it|place order|place my order|place the order|proceed|book it|order kar do|kar do|ok|sure|confirm order)\b/.test(lower) || (confirmedTotal !== null && /\b(yes|confirm|haan|approve|ok)\b/.test(lower))) {
     return { ...base(), action: "confirm_order" };
   }
   if (/^(no|nope|nahi|nah|don't|dont|stop|cancel|wait|hold on)\b/.test(lower) && lower.length < 40) {
