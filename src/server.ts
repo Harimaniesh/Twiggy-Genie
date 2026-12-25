@@ -417,7 +417,7 @@ app.post("/api/auth/login", rateLimit(30), (req, res) => {
   }
 });
 
-// Zomato/Swiggy-style Login OTP flow: sends real email via Resend/SendGrid when configured.
+// Email Login OTP flow: sends real email via Resend/SendGrid when configured.
 // Never pretends an email was sent when no provider is configured or when delivery fails.
 app.post("/api/auth/otp/request", rateLimit(15), async (req, res) => {
   res.setHeader("Cache-Control", "no-store");

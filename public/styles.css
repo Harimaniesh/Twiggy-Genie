@@ -181,7 +181,7 @@ textarea { resize: vertical; }
 .veg-mark.egg { border-color: #d97706; }
 .veg-mark.egg::after { background: #d97706; }
 
-/* ---------- Auth Landing (Zomato Inspired) ---------- */
+/* ---------- Auth Landing ---------- */
 .auth-scroll {
   height: 100vh;
   width: 100%;
@@ -480,7 +480,7 @@ textarea { resize: vertical; }
   gap: 18px;
 }
 
-/* ---------- Zomato-Style Discover / Home ---------- */
+/* ---------- Discover / Home ---------- */
 .hero-banner {
   background: linear-gradient(120deg, #fff1f2 0%, #fff7ed 55%, #edf9ef 100%);
   border: 1px solid var(--border);

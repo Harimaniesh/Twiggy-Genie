@@ -991,7 +991,7 @@ function renderAuthScreen() {
           " in minutes.",
         ]),
         h("p", {
-          text: "Inspired by the simplicity of Zomato, Swiggy & Blinkit — browse 120 restaurants with real photos, chat with Genie AI, pay simply, get instant SMS/Email/WhatsApp updates, and verify delivery with a secure 6-digit OTP.",
+          text: "Browse 120 restaurants with real photos, chat with Genie AI, pay simply, get instant SMS/Email/WhatsApp updates, and verify delivery with a secure 6-digit OTP.",
         }),
         h("div", { class: "photo-collage" }, [
           h("div", { class: "collage-tile" }, [h("img", { src: "/images/biryani.jpg", alt: "Hyderabadi Biryani" }), h("span", { class: "collage-label", text: "Biryani" })]),
@@ -1168,7 +1168,7 @@ function renderTopBar() {
   ]);
 }
 
-// ---------------- Home / Discover (Zomato + Swiggy + Blinkit Style) ----------------
+// ---------------- Home / Discover ----------------
 function renderHomeView() {
   const f = state.exploreFilters;
   const apply = async () => { await loadRestaurants(); render(); };
