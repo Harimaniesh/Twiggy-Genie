@@ -6,7 +6,7 @@ Twiggy Genie is a full-stack AI food-ordering system built for the **India AI Op
 
 ```bash
 npm install
-npm test        # 28 unit, security, firewall v2, OTP, reorder & real HTTP MCP tests
+npm test        # 31 unit, security, agentic & real HTTP MCP tests
 npm run check   # strict TypeScript typecheck
 npm run eval    # 40 sample intents + 20 adversarial hidden-style checks
 npm run doctor  # inspect Node, .env, dataset & integration status (no secret leaks)
@@ -72,7 +72,7 @@ npx @modelcontextprotocol/inspector
 ```
 Select **Streamable HTTP**, paste `http://127.0.0.1:3000/mcp`, and add header `Authorization: Bearer <YOUR_EVAL_TOKEN>`.
 
-> **Delivery OTP & Lifecycle Note:** Automated order stages advance `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY` automatically (~30s/stage). Transitioning to `DELIVERED` enforces 6-digit **Delivery OTP** verification via `/api/orders/:id/verify-otp` (sent to the customer's SMS/Email/WhatsApp Inbox) so handovers stay secure.
+> **Delivery OTP & Lifecycle Note:** Real customer web accounts (`is_eval = 0`) enforce 6-digit **Delivery OTP** verification via `/api/orders/:id/verify-otp` (sent via SMS/Email/WhatsApp) before transitioning from `OUT_FOR_DELIVERY` to `DELIVERED`. Isolated automated evaluation accounts (`POST /api/eval/token`, `is_eval = 1`) progress cleanly through all 5 stages (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) without stalling on OTP.
 
 ### 3. MCP Tools Exposed (Typed Zod Input & Output Schemas)
 
@@ -130,11 +130,11 @@ Executed against an isolated in-memory SQLite database seeded with the full v1 d
 | Sample intents evaluated | **40 / 40** (`100.0%` task success) |
 | Constraint violations (diet / allergen / unconfirmed order / injection) | **0** |
 | Hidden-style adversarial suite | **20 / 20** passed (incl. zero-width Unicode, HTML comments, allergen spoof, safe alternatives & combo optimizer) |
-| Average MCP tool calls per intent | **6.38** |
-| Average end-to-end latency | **26.65 ms** |
+| Average MCP tool calls per intent | **6.03** |
+| Average end-to-end latency | **28.02 ms** |
 | Total estimated API cost | **$0.00** (deterministic MCP engine) |
 
-> **Honest note:** The `$0.00` cost and `26.65 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
+> **Honest note:** The `$0.00` cost and `28.02 ms` latency reflect the built-in deterministic multi-turn MCP agent (`genie-deterministic-mcp`). When `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_MODEL` is supplied, run `npm run eval -- --live` to benchmark live LLM tool-calling over the same MCP tools (with real provider latency and token cost saved to `eval-results-live.json`).
 
 ## Full-Stack Enhancements (v1.2)
 

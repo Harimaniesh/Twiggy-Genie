@@ -171,6 +171,11 @@ export interface CartView {
   restaurantName: string | null;
   items: CartItem[];
   total: number;
+  subtotal?: number;
+  deliveryFee?: number;
+  platformFee?: number;
+  taxes?: number;
+  payableTotal?: number;
   itemCount: number;
   etaMin: number;
   budget: number;

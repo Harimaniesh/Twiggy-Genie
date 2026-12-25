@@ -1415,3 +1415,23 @@ textarea { resize: vertical; }
   .tracking-side-panel.expanded { max-height: none; }
   .mobile-expand-btn { display: inline-flex; align-self: center; }
 }
+
+/* Custom Twiggy Brand Logo */
+.brand-logo-auth {
+  height: 62px;
+  width: auto;
+  max-width: 240px;
+  object-fit: contain;
+  display: block;
+}
+.brand-logo-nav {
+  height: 40px;
+  width: auto;
+  max-width: 160px;
+  object-fit: contain;
+  display: block;
+}
+@media (max-width: 640px) {
+  .brand-logo-auth { height: 50px; }
+  .brand-logo-nav { height: 34px; max-width: 120px; }
+}

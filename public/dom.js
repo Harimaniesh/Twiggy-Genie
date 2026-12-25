@@ -3,6 +3,18 @@
  * Guarantees XSS immunity: never uses innerHTML, outerHTML, or insertAdjacentHTML.
  */
 
+function isSafeUrl(attr, val) {
+  const s = String(val).trim();
+  if (!s || s.startsWith("/") || s.startsWith("#") || s.startsWith("./")) return true;
+  const lower = s.toLowerCase();
+  if (attr === "src" && lower.startsWith("data:image/")) return true;
+  return (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://") ||
+    (attr === "href" && (lower.startsWith("mailto:") || lower.startsWith("tel:")))
+  );
+}
+
 export function h(tag, attrs = {}, children = []) {
   const el = document.createElement(tag);
   if (attrs && typeof attrs === "object") {
@@ -18,6 +30,9 @@ export function h(tag, attrs = {}, children = []) {
         for (const [dk, dv] of Object.entries(v)) {
           el.dataset[dk] = String(dv);
         }
+      } else if ((k === "href" || k === "src") && !isSafeUrl(k, v)) {
+        // Drop unsafe URL schemes (e.g. javascript:, data:text/html) as defense in depth
+        continue;
       } else if (k === "value" && ("value" in el)) {
         el.value = String(v);
       } else if (k === "checked" && ("checked" in el)) {

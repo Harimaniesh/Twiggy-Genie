@@ -424,10 +424,29 @@ export async function sendLoginOtpEmail(emailRaw: string): Promise<{
   provider: "resend" | "sendgrid" | "sandbox";
   providerRef: string;
   errorDetail: string;
+  blockedPrivileged?: boolean;
 }> {
   const email = emailRaw.trim().toLowerCase();
-  const { otp, expiresAt } = issueLoginOtp(email);
   const emailMasked = maskEmail(email);
+
+  // Never allow OTP login (or sandbox demoOtp) for privileged admin / delivery_agent accounts.
+  const privRow = getDb()
+    .prepare("SELECT role FROM users WHERE LOWER(email) = ? AND is_eval = 0")
+    .get(email) as { role?: string } | undefined;
+  if (privRow?.role === "admin" || privRow?.role === "delivery_agent") {
+    return {
+      otp: "",
+      expiresAt: 0,
+      emailMasked,
+      deliveryStatus: "FAILED",
+      provider: "sandbox",
+      providerRef: "",
+      errorDetail: "PRIVILEGED_OTP_BLOCKED",
+      blockedPrivileged: true,
+    };
+  }
+
+  const { otp, expiresAt } = issueLoginOtp(email);
   const subject = `${otp} is your Twiggy Genie Login OTP`;
   const textBody = [
     `Your Twiggy Genie 6-digit login OTP is: ${otp}`,
@@ -500,17 +519,29 @@ export async function sendLoginOtpEmail(emailRaw: string): Promise<{
 export function consumeLoginOtp(emailRaw: string, otp: string): boolean {
   const db = getDb();
   const email = emailRaw.trim().toLowerCase();
-  const row = db.prepare("SELECT * FROM login_otps WHERE email = ?").get(email);
-  if (!row) return false;
-  if (Number(row.expires_at) < Date.now() || Number(row.attempts) >= 5) {
-    db.prepare("DELETE FROM login_otps WHERE email = ?").run(email);
-    return false;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const row = db.prepare("SELECT * FROM login_otps WHERE email = ?").get(email);
+    if (!row) {
+      db.exec("COMMIT");
+      return false;
+    }
+    if (Number(row.expires_at) < Date.now() || Number(row.attempts) >= 5) {
+      db.prepare("DELETE FROM login_otps WHERE email = ?").run(email);
+      db.exec("COMMIT");
+      return false;
+    }
+    const ok = verifyOtpHash(otp, String(row.otp_hash), String(row.otp_salt));
+    if (!ok) {
+      db.prepare("UPDATE login_otps SET attempts = attempts + 1 WHERE email = ?").run(email);
+      db.exec("COMMIT");
+      return false;
+    }
+    const del = db.prepare("DELETE FROM login_otps WHERE email = ?").run(email);
+    db.exec("COMMIT");
+    return del.changes === 1;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
   }
-  const ok = verifyOtpHash(otp, String(row.otp_hash), String(row.otp_salt));
-  if (!ok) {
-    db.prepare("UPDATE login_otps SET attempts = attempts + 1 WHERE email = ?").run(email);
-    return false;
-  }
-  db.prepare("DELETE FROM login_otps WHERE email = ?").run(email);
-  return true;
 }

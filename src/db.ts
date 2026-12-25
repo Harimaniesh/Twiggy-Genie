@@ -31,6 +31,7 @@ export function getDb(): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   // Use DELETE journal mode on ephemeral serverless tmpfs (Vercel) to avoid orphaned WAL files.
   db.exec(process.env.VERCEL ? "PRAGMA journal_mode = DELETE;" : "PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
   initSchema(db);
   seedDatasetIfEmpty(db);
@@ -353,6 +354,10 @@ function initSchema(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS idx_locations_order ON location_updates(order_id, recorded_at DESC);
     CREATE INDEX IF NOT EXISTS idx_order_msgs ON order_messages(order_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_previews_user ON previews(user_id, used);
+    CREATE INDEX IF NOT EXISTS idx_group_members_code ON group_members(group_code);
+    CREATE INDEX IF NOT EXISTS idx_group_items_code ON group_items(group_code);
   `);
 
   // Non-destructive column migrations for existing databases
@@ -391,6 +396,12 @@ function initSchema(db: DatabaseSync) {
       // Column already exists
     }
   }
+
+  // Indexes on migrated columns must run after ALTER TABLE migrations
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_orders_agent ON orders(agent_id);
+    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+  `);
 
   seedDeliveryAgentsIfEmpty(db);
 }

@@ -456,6 +456,8 @@ async function updateCartQty(dishId, qty, mode = "set") {
     toast(err.message, "error");
     await refreshAllStatus();
     render();
+  } finally {
+    isPlacingOrder = false;
   }
 }
 
@@ -547,12 +549,16 @@ async function useMyCurrentLocationCheckout() {
   );
 }
 
+let isPlacingOrder = false;
+
 async function confirmPlaceOrder(confirmationId, total, needsExtra, inputAmount, paymentMethod) {
+  if (isPlacingOrder) return;
   const loc = state.checkoutLoc;
   if (!loc.confirmed) {
     toast("Please click 'Confirm Delivery Location' before placing your order.", "warn");
     return;
   }
+  isPlacingOrder = true;
   try {
     const body = {
       confirmationId,
@@ -596,6 +602,8 @@ async function confirmPlaceOrder(confirmationId, total, needsExtra, inputAmount,
     toast(err.message, "error");
     await refreshAllStatus();
     render();
+  } finally {
+    isPlacingOrder = false;
   }
 }
 
@@ -971,9 +979,8 @@ function renderAuthScreen() {
     h("div", { class: "auth-screen" }, [
       h("div", { class: "auth-hero" }, [
         h("div", { class: "auth-brand", style: "justify-content:space-between;width:100%;" }, [
-          h("div", { class: "row-gap" }, [
-            h("div", { class: "brand-mark" }, [svgIcon("sparkles", 22)]),
-            h("strong", { style: "font-size:1.35rem;color:var(--brand);", text: "twiggy" }),
+          h("div", { class: "row-gap", style: "flex-wrap:wrap;" }, [
+            h("img", { src: "/images/twiggy-logo.png", alt: "twiggy — Hungry? Order Now!", class: "brand-logo-auth" }),
             h("span", { class: "pill pill-green", text: "Safe AI Ordering" }),
           ]),
           renderLangSelect(),
@@ -1113,11 +1120,8 @@ function renderTopBar() {
 
   return h("header", { class: "topbar" }, [
     h("div", { class: "brand", onClick: () => { state.tab = "home"; render(); } }, [
-      h("div", { class: "brand-mark" }, [svgIcon("sparkles", 20)]),
-      h("div", {}, [
-        h("div", { class: "brand-title", text: "twiggy" }),
-        h("div", { class: "brand-sub", text: `📍 ${state.user.profile.city} • ${state.user.profile.diet.toUpperCase()}` }),
-      ]),
+      h("img", { src: "/images/twiggy-logo.png", alt: "twiggy", class: "brand-logo-nav" }),
+      h("div", { class: "brand-sub", text: `📍 ${state.user.profile.city} • ${state.user.profile.diet.toUpperCase()}` }),
     ]),
     h("nav", { class: "topbar-nav" }, [
       navTab("home", t("nav_home"), "store"),
@@ -1789,11 +1793,20 @@ function renderRightCart() {
             ])
           ),
           h("div", { class: "mt-12" }, [
-            h("div", { class: "row-between muted" }, [h("span", { text: "Budget meter" }), h("span", { text: `₹${c.total} / ₹${c.budget}` })]),
+            h("div", { class: "row-between muted" }, [
+              h("span", { text: "Budget meter" }),
+              h("span", { text: `₹${c.total} / ₹${c.budget} (${c.total <= c.budget ? `₹${c.budget - c.total} left` : `₹${c.total - c.budget} over`})` }),
+            ]),
             h("div", { class: "budget-bar" }, [h("div", { class: `budget-fill ${c.overBudget ? "over" : ""}`, style: `width:${pct}%` })]),
           ]),
-          h("div", { class: "total-row" }, [h("span", { text: "To Pay" }), h("span", { text: `₹${c.total}` })]),
-          h("button", { class: "btn btn-green btn-block", onClick: openCheckoutPreview, text: `Proceed to Pay • ₹${c.total}` }),
+          h("div", { style: "margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--surface-2);font-size:0.78rem;display:flex;flex-direction:column;gap:4px;" }, [
+            h("div", { class: "row-between muted" }, [h("span", { text: "Item Subtotal" }), h("span", { text: `₹${c.subtotal ?? c.total}` })]),
+            h("div", { class: "row-between muted" }, [h("span", { text: "Delivery Fee" }), h("span", { text: (c.deliveryFee ?? 0) === 0 ? "FREE" : `₹${c.deliveryFee}` })]),
+            h("div", { class: "row-between muted" }, [h("span", { text: "Platform Fee" }), h("span", { text: `₹${c.platformFee ?? 0}` })]),
+            h("div", { class: "row-between muted" }, [h("span", { text: "Est. GST (5%)" }), h("span", { text: `₹${c.taxes ?? 0}` })]),
+          ]),
+          h("div", { class: "total-row" }, [h("span", { text: "To Pay (incl. fees)" }), h("span", { text: `₹${c.payableTotal ?? c.total}` })]),
+          h("button", { class: "btn btn-green btn-block", onClick: openCheckoutPreview, text: `Proceed to Pay • ₹${c.payableTotal ?? c.total}` }),
         ]),
     h("div", { class: "rail-card" }, [
       h("h3", { text: "Your Safety Promise" }),

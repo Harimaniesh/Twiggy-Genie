@@ -40,6 +40,33 @@ const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb" }));
 
+// Clean JSON syntax error handling (never leak Express HTML stack traces)
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (err?.type === "entity.parse.failed" || (err instanceof SyntaxError && "body" in err)) {
+    return void res.status(400).json({ error: "Invalid JSON payload" });
+  }
+  next(err);
+});
+
+// Strict allow-listed CORS for remote MCP / eval token clients (never wildcard * with credentials)
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean)
+);
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && (ALLOWED_ORIGINS.has(origin) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin))) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, Mcp-Session-Id");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    if (req.method === "OPTIONS") return void res.status(204).end();
+  }
+  next();
+});
+
 const PUBLIC_DIR = resolve(process.cwd(), "public");
 const SESSION_COOKIE = "twiggy_session";
 const CSRF_COOKIE = "twiggy_csrf";
@@ -66,12 +93,19 @@ app.use((req, res, next) => {
   next();
 });
 
-// Lightweight in-memory rate limiter
+// Lightweight in-memory rate limiter with expired-bucket eviction & bounded memory
+const MAX_RATE_BUCKETS = 10_000;
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function rateLimit(maxPerMin: number) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.path}:${req.ip ?? "local"}`;
     const now = Date.now();
+    if (rateBuckets.size > MAX_RATE_BUCKETS) {
+      for (const [k, v] of rateBuckets) {
+        if (v.resetAt < now) rateBuckets.delete(k);
+      }
+      if (rateBuckets.size > MAX_RATE_BUCKETS) rateBuckets.clear();
+    }
+    const key = `${req.path}:${req.ip ?? "local"}`;
     let bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt < now) {
       bucket = { count: 0, resetAt: now + 60_000 };
@@ -93,7 +127,11 @@ function parseCookies(header?: string): Record<string, string> {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    out[k] = decodeURIComponent(v);
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // Ignore malformed percent-encoded cookie values instead of throwing URIError
+    }
   }
   return out;
 }
@@ -207,8 +245,8 @@ const evalProfileSchema = z.object({
   diet: z.enum(["veg", "jain", "eggetarian", "nonveg"]),
   allergens: z.array(z.string()).default([]),
   city: z.string().min(1),
-  budget: z.number().positive().optional(),
-  address: z.string().optional(),
+  budget: z.number().positive().max(100_000).optional(),
+  address: z.string().max(240).optional(),
 });
 
 const signupSchema = z.object({
@@ -389,6 +427,14 @@ app.post("/api/auth/otp/request", rateLimit(15), async (req, res) => {
   if (!parsed.success) return void res.status(400).json({ error: "Please enter a valid email address" });
   try {
     const result = await sendLoginOtpEmail(parsed.data.email);
+
+    if (result.blockedPrivileged) {
+      return void res.status(403).json({
+        ok: false,
+        sent: false,
+        error: "OTP login is not available for this account. Please use password sign-in.",
+      });
+    }
 
     if (result.deliveryStatus === "SENT_RESEND" || result.deliveryStatus === "SENT_SENDGRID") {
       return void res.json({
@@ -887,8 +933,8 @@ app.post("/api/orders/:id/messages", requireAuth, rateLimit(40), (req: AuthedReq
 
 // ---------------- Delivery Agent Portal APIs ----------------
 
-app.get("/api/agent/orders", requireAuth, requireRole("delivery_agent", "admin"), (_req, res) => {
-  res.json({ orders: features.searchAdminOrders("", "ALL") });
+app.get("/api/agent/orders", requireAuth, requireRole("delivery_agent", "admin"), (req: AuthedReq, res) => {
+  res.json({ orders: features.searchAgentOrders(req.user!) });
 });
 
 // ---------------- Protected Admin / Developer Dashboard APIs ----------------
@@ -1040,9 +1086,17 @@ app.post("/api/mcp/config", requireAuth, rateLimit(20), (req: AuthedReq, res) =>
       budget: p.budget,
       address: p.address,
     });
-    const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
-    const host = String(req.headers["x-forwarded-host"] || req.get("host") || "127.0.0.1:3000").split(",")[0].trim();
-    const mcpUrl = `${proto}://${host}/mcp`;
+    const configuredBase = process.env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, "");
+    let mcpUrl = "http://127.0.0.1:3000/mcp";
+    if (configuredBase && /^https?:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(configuredBase)) {
+      mcpUrl = `${configuredBase}/mcp`;
+    } else {
+      const rawProto = String(req.protocol || "http").toLowerCase();
+      const proto = rawProto === "https" ? "https" : "http";
+      const rawHost = String(req.get("host") || "").trim();
+      const host = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : `127.0.0.1:${PORT}`;
+      mcpUrl = `${proto}://${host}/mcp`;
+    }
     const cursorConfig = {
       mcpServers: {
         "twiggy-genie": {
@@ -1109,7 +1163,7 @@ app.get("/api/orders/:id/stream", requireAuth, (req: AuthedReq, res) => {
 
 // ---------------- Genie Agent Streaming Chat (M4 + G1) ----------------
 
-app.post("/api/chat/stream", requireAuth, async (req: AuthedReq, res) => {
+app.post("/api/chat/stream", requireAuth, rateLimit(30), async (req: AuthedReq, res) => {
   const schema = z.object({ message: z.string().min(1).max(800) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return void res.status(400).json({ error: "Message is required" });
@@ -1127,8 +1181,8 @@ app.post("/api/chat/stream", requireAuth, async (req: AuthedReq, res) => {
       },
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Agent error";
-    res.write(`${JSON.stringify({ type: "token", text: `Sorry, something went wrong: ${msg}` })}\n`);
+    console.error("[Twiggy Chat Error]", err instanceof Error ? err.message : "Unknown error");
+    res.write(`${JSON.stringify({ type: "token", text: "Sorry, something went wrong while processing your request. Please try again." })}\n`);
   } finally {
     res.end();
   }
@@ -1264,7 +1318,7 @@ app.post("/api/llm/config", requireAuth, (req: AuthedReq, res) => {
   res.json({ ok: true, llm: getPublicLlmStatus(req.user!.id) });
 });
 
-app.post("/api/llm/test", requireAuth, async (req: AuthedReq, res) => {
+app.post("/api/llm/test", requireAuth, rateLimit(20), async (req: AuthedReq, res) => {
   const config = resolveLlmConfig(req.user!.id);
   const result = await testLlmConnection(config);
   res.json(result);
@@ -1272,7 +1326,7 @@ app.post("/api/llm/test", requireAuth, async (req: AuthedReq, res) => {
 
 // ---------------- Group Orders (Bonus) ----------------
 
-app.post("/api/groups", requireAuth, (req: AuthedReq, res) => {
+app.post("/api/groups", requireAuth, rateLimit(20), (req: AuthedReq, res) => {
   try {
     res.status(201).json(core.createGroupOrder(req.user!));
   } catch (err) {
@@ -1280,7 +1334,7 @@ app.post("/api/groups", requireAuth, (req: AuthedReq, res) => {
   }
 });
 
-app.get("/api/groups/:code", requireAuth, (req: AuthedReq, res) => {
+app.get("/api/groups/:code", requireAuth, rateLimit(60), (req: AuthedReq, res) => {
   try {
     res.json(core.getGroupOrder(req.params.code));
   } catch (err) {
@@ -1288,7 +1342,7 @@ app.get("/api/groups/:code", requireAuth, (req: AuthedReq, res) => {
   }
 });
 
-app.post("/api/groups/:code/items", requireAuth, (req: AuthedReq, res) => {
+app.post("/api/groups/:code/items", requireAuth, rateLimit(30), (req: AuthedReq, res) => {
   const schema = z.object({
     memberName: z.string().min(1).max(40),
     diet: z.enum(["veg", "jain", "eggetarian", "nonveg"]),

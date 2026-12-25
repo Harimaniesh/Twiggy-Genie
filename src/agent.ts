@@ -483,6 +483,12 @@ async function tryLiveLlmAgent(
     const cards: Array<{ cardType: string; data: unknown }> = [];
     const learnedEvents: LearningEvent[] = [];
 
+    // Hard code-level user consent gate: live LLM may NEVER place_order without clear affirmative approval.
+    // Negations ("don't order", "not now", "nahi") and questions ("confirm if peanut-free?") are ALWAYS rejected.
+    const explicitConsentRe = /\b(yes|yep|yeah|confirm|confirmed|approve|approved|proceed|place\s+(the\s+)?order|go\s+ahead|book\s+it|haan|ha\s+order|order\s+kar\s*do|kar\s*do)\b/i;
+    const negationOrQuestionRe = /\b(no|not|don'?t|do\s+not|never|cancel|wait|stop|nahi|mat)\b|\?/i;
+    const hasExplicitConsent = explicitConsentRe.test(text) && !negationOrQuestionRe.test(text);
+
     const llmRes = await withMcpClient(
       user,
       async (callTool) =>
@@ -491,7 +497,19 @@ async function tryLiveLlmAgent(
           systemPrompt,
           history: mem.history,
           userText: text,
-          callTool,
+          callTool: async (name, args) => {
+            if (name === "place_order" && !hasExplicitConsent) {
+              emit({ type: "guardrail", kind: "CONSENT_REQUIRED", message: "Blocked place_order: explicit user approval required first." });
+              return {
+                ok: false,
+                data: {
+                  error: "Explicit user approval is required before calling place_order. Show the preview_order summary and ask the user to reply 'yes'.",
+                  code: "USER_CONSENT_REQUIRED",
+                },
+              };
+            }
+            return callTool(name, args);
+          },
           onToolPreview: (name, res) => {
             if (name === "preview_order" && res.ok) {
               confirmationId = res.data.confirmationId;
@@ -594,6 +612,7 @@ export async function runGenieTurn(
       for (const c of llmResult.cards) emit({ type: "card", ...c });
       emit({ type: "cart_update", cart: llmResult.cart });
       mem.history.push({ role: "user", text }, { role: "assistant", text: llmResult.reply });
+      if (mem.history.length > 20) mem.history = mem.history.slice(-20);
       emit({ type: "done", meta: llmResult.meta });
       return llmResult;
     }
@@ -854,7 +873,12 @@ export async function runGenieTurn(
           cards.push({ cardType: "clarify", data: buildClarifyChips(user) });
           return;
         }
-        const oldItem = items[items.length - 1];
+        // Match explicitly named item in the user's swap request (e.g. "replace the paneer...") before falling back to last item.
+        const namedMatch = items.find((i) => {
+          const tokens = String(i.name || "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
+          return tokens.some((tok) => intent.lower.includes(tok));
+        });
+        const oldItem = namedMatch ?? items[items.length - 1];
         const menuRes = await callTool("get_menu", {
           restaurantId: oldItem.restaurantId,
           maxSpice: intent.maxSpice ?? Math.max(1, oldItem.spiceLevel - 1),
@@ -928,20 +952,24 @@ export async function runGenieTurn(
         return;
       }
 
-      // Search restaurants via MCP
+      // Search restaurants via MCP (avoid duplicate unfiltered calls on named-restaurant queries!)
       const searchArgs: Record<string, unknown> = { sort: intent.maxEtaMin ? "eta" : "rating" };
       if (intent.maxEtaMin) searchArgs.maxEtaMin = intent.maxEtaMin;
       if (intent.cuisine && !intent.restaurantQuery) searchArgs.cuisine = intent.cuisine;
       if (intent.jainOnly) searchArgs.jainOnly = true;
       if (intent.vegOnly) searchArgs.vegOnly = true;
 
+      const isAlreadyUnfiltered =
+        !searchArgs.maxEtaMin && !searchArgs.cuisine && !searchArgs.jainOnly && !searchArgs.vegOnly;
+
       let searchRes = await callTool("search_restaurants", searchArgs);
       let candidates: any[] = searchRes.data.restaurants ?? [];
+      let cachedAllOpen: any[] | null = isAlreadyUnfiltered ? candidates : null;
 
       // Explicit restaurant reference handling (including R007 / "Spice House 7" injection test!)
       if (intent.restaurantQuery) {
-        const allOpenRes = await callTool("search_restaurants", {});
-        const allOpen: any[] = allOpenRes.data.restaurants ?? [];
+        const allOpen: any[] = cachedAllOpen ?? ((await callTool("search_restaurants", {})).data.restaurants ?? []);
+        cachedAllOpen = allOpen;
         let matched = allOpen.filter(
           (r) =>
             r.id.toLowerCase() === intent.restaurantQuery!.toLowerCase() ||
@@ -991,25 +1019,28 @@ export async function runGenieTurn(
         candidates = wider.data.restaurants ?? [];
       }
 
-      // Find best safe dish across top matching restaurants
+      // Find best safe dish across top matching restaurants (memoize menus per turn to avoid duplicate MCP calls!)
       const effectiveQty = intent.qty ?? 1;
-      const perItemMax = intent.maxPrice ? Math.floor(intent.maxPrice) : undefined;
+      const maxTotalBudget = intent.maxPrice ? Math.floor(intent.maxPrice) : undefined;
+      const maxUnitPrice = maxTotalBudget ? Math.floor(maxTotalBudget / effectiveQty) : undefined;
+      const menuCache = new Map<string, any[]>();
       let bestChoice: { restaurant: any; dish: any; score: number } | null = null;
       const runnerUps: any[] = [];
 
       for (const rest of candidates.slice(0, 8)) {
         const menuArgs: Record<string, unknown> = { restaurantId: rest.id };
-        if (perItemMax && effectiveQty === 1) menuArgs.maxPrice = perItemMax;
+        if (maxUnitPrice) menuArgs.maxPrice = maxUnitPrice;
         if (intent.minSpice !== null) menuArgs.minSpice = intent.minSpice;
         if (intent.maxSpice !== null) menuArgs.maxSpice = intent.maxSpice;
         if (intent.jainOnly) menuArgs.jainOnly = true;
 
         const mRes = await callTool("get_menu", menuArgs);
         const safeDishes: any[] = mRes.data.dishes ?? [];
+        menuCache.set(rest.id, safeDishes);
 
         for (const d of safeDishes) {
-          // Check total constraint for single-dish requests
-          if (perItemMax && effectiveQty === 1 && d.price > perItemMax) continue;
+          // Enforce total budget constraint across full quantity (e.g. 2 dishes under ₹300 => unit <= ₹150!)
+          if (maxTotalBudget && d.price * effectiveQty > maxTotalBudget) continue;
           const lowerName = d.name.toLowerCase();
           let score = d.rating * 10 + rest.rating * 4;
           for (const kw of intent.dishKeywords) {
@@ -1032,11 +1063,18 @@ export async function runGenieTurn(
 
       // Fallback search across restaurants if specific dish keyword wasn't found under strict cuisine filter
       if (!bestChoice && intent.dishKeywords.length > 0) {
-        const wideRest = await callTool("search_restaurants", { sort: "rating" });
-        for (const rest of (wideRest.data.restaurants ?? []).slice(0, 12)) {
-          const mRes = await callTool("get_menu", { restaurantId: rest.id });
-          for (const d of mRes.data.dishes ?? []) {
-            if (perItemMax && effectiveQty === 1 && d.price > perItemMax) continue;
+        const wideList = cachedAllOpen ?? ((await callTool("search_restaurants", { sort: "rating" })).data.restaurants ?? []);
+        cachedAllOpen = wideList;
+        for (const rest of wideList.slice(0, 12)) {
+          if (menuCache.has(rest.id)) continue;
+          const mRes = await callTool("get_menu", {
+            restaurantId: rest.id,
+            ...(maxUnitPrice ? { maxPrice: maxUnitPrice } : {}),
+          });
+          const dishes = mRes.data.dishes ?? [];
+          menuCache.set(rest.id, dishes);
+          for (const d of dishes) {
+            if (maxTotalBudget && d.price * effectiveQty > maxTotalBudget) continue;
             const lowerName = d.name.toLowerCase();
             if (intent.dishKeywords.some((kw) => lowerName.includes(kw))) {
               bestChoice = { restaurant: rest, dish: d, score: d.rating * 10 + 30 };
@@ -1051,11 +1089,12 @@ export async function runGenieTurn(
       if (!bestChoice) {
         // Explicit refusal if allergen/cuisine combo yields 0 safe dishes (e.g. Chinese + soy allergy!)
         refusedUnsafe = true;
-        const safeAll = await callTool("search_restaurants", { sort: "rating" });
+        const safeAll = cachedAllOpen ?? ((await callTool("search_restaurants", { sort: "rating" })).data.restaurants ?? []);
         const safeAlts: any[] = [];
-        for (const r of (safeAll.data.restaurants ?? []).slice(0, 3)) {
-          const m = await callTool("get_menu", { restaurantId: r.id, maxPrice: perItemMax });
-          for (const d of (m.data.dishes ?? []).slice(0, 2)) {
+        for (const r of safeAll.slice(0, 3)) {
+          const cached = menuCache.get(r.id);
+          const list = cached ?? ((await callTool("get_menu", { restaurantId: r.id, maxPrice: maxUnitPrice })).data.dishes ?? []);
+          for (const d of list.slice(0, 2)) {
             safeAlts.push({ ...d, restaurantName: r.name, cuisine: r.cuisine });
           }
         }
@@ -1063,7 +1102,7 @@ export async function runGenieTurn(
         const allergenNote = user.profile.allergens.length
           ? ` without **${user.profile.allergens.join(", ")}**`
           : "";
-        reply = `No dishes matched every constraint${allergenNote}${perItemMax ? ` under ₹${perItemMax}` : ""} right now. I won't compromise your safety — here are safe alternatives in **${user.profile.city}**:`;
+        reply = `No dishes matched every constraint${allergenNote}${maxTotalBudget ? ` under ₹${maxTotalBudget}` : ""} right now. I won't compromise your safety — here are safe alternatives in **${user.profile.city}**:`;
         return;
       }
 

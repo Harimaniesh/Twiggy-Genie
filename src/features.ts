@@ -305,6 +305,9 @@ export function recordOrderLocation(
   lng: number,
   accuracyM: number | null = null
 ): LocationPoint {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180 || (lat === 0 && lng === 0)) {
+    throw new Rejected("Invalid GPS coordinates provided.", "INVALID_COORDINATES", 400);
+  }
   const db = getDb();
   const orderRow = db.prepare("SELECT dest_lat, dest_lng, cancelled, delivery_otp_verified, detailed_stage FROM orders WHERE order_id = ?").get(orderId);
   if (!orderRow) throw new Rejected("Order not found", "ORDER_NOT_FOUND", 404);
@@ -665,7 +668,7 @@ export function searchAdminOrders(query = "", statusFilter = "") {
   const q = `%${query.trim().toLowerCase()}%`;
   const rows = db
     .prepare(
-      `SELECT o.*, u.name AS customer_name, u.email AS customer_email
+      `SELECT o.*, u.name AS customer_name, u.email AS customer_email, u.is_eval AS customer_is_eval
        FROM orders o
        LEFT JOIN users u ON u.id = o.user_id
        WHERE (? = '%%' OR LOWER(o.order_id) LIKE ? OR LOWER(o.restaurant_name) LIKE ? OR LOWER(COALESCE(u.name,'')) LIKE ?)
@@ -676,8 +679,9 @@ export function searchAdminOrders(query = "", statusFilter = "") {
   const mapped = rows.map((r) => {
     const cancelled = Boolean(r.cancelled);
     const otpVerified = Boolean(r.delivery_otp_verified);
+    const isEvalOwner = Boolean(r.customer_is_eval);
     const rawStage = Math.min(4, Math.max(0, Math.floor((Date.now() - Number(r.placed_at)) / 30_000) + Number(r.stage_offset ?? 0)));
-    const stageIndex = otpVerified ? 4 : Math.min(3, rawStage);
+    const stageIndex = otpVerified || isEvalOwner ? rawStage : Math.min(3, rawStage);
     const stages: OrderStatus[] = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
     const status: OrderStatus = cancelled ? "CANCELLED" : stages[stageIndex];
     const agent = getAgentById(r.agent_id ? String(r.agent_id) : null);
@@ -713,6 +717,24 @@ export function searchAdminOrders(query = "", statusFilter = "") {
 
   if (!statusFilter || statusFilter === "ALL") return mapped;
   return mapped.filter((o) => o.status === statusFilter);
+}
+
+/**
+ * Strict RBAC-scoped order list for delivery partners:
+ * Delivery agents only ever see orders assigned to their own agent record(s).
+ * Admins see all orders.
+ */
+export function searchAgentOrders(user: UserRecord) {
+  const all = searchAdminOrders("", "ALL");
+  if (user.role === "admin") return all;
+  const myAgentIds = new Set(
+    getDb()
+      .prepare("SELECT id FROM delivery_agents WHERE user_id = ?")
+      .all(user.id)
+      .map((r) => String(r.id))
+  );
+  if (!myAgentIds.size) return [];
+  return all.filter((o) => o.agent && myAgentIds.has(o.agent.id));
 }
 
 export function adminUpdateOrder(

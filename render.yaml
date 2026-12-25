@@ -4,6 +4,11 @@ services:
     runtime: docker
     plan: free
     healthCheckPath: /api/health
+    # For persistent SQLite storage across redeploys on a paid Render plan, uncomment:
+    # disk:
+    #   name: twiggy-data
+    #   mountPath: /app/data
+    #   sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
@@ -11,7 +16,17 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: 3000
+      - key: TWIGGY_DB_PATH
+        value: /app/data/twiggy.db
+      - key: ALLOWED_ORIGINS
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: GOOGLE_MAPS_BROWSER_KEY
+        sync: false
+      - key: GOOGLE_MAPS_SERVER_KEY
         sync: false

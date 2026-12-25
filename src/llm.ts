@@ -274,6 +274,15 @@ function openAiEndpoint(config: LlmConfig): string {
   }
 }
 
+const READ_ONLY_TOOLS = new Set(["search_restaurants", "get_menu", "view_cart"]);
+
+function compactHistory(history: Array<{ role: "user" | "assistant"; text: string }>) {
+  return history.slice(-6).map((h) => ({
+    role: h.role,
+    text: h.text.length > 400 ? `${h.text.slice(0, 400)}...` : h.text,
+  }));
+}
+
 export async function runLiveLlmLoop(params: {
   config: LlmConfig;
   systemPrompt: string;
@@ -282,13 +291,33 @@ export async function runLiveLlmLoop(params: {
   callTool: (name: string, args: Record<string, unknown>) => Promise<{ ok: boolean; data: any }>;
   onToolPreview?: (name: string, res: { ok: boolean; data: any }) => void;
 }): Promise<LlmTurnResult | null> {
-  const { config, systemPrompt, history, userText, callTool, onToolPreview } = params;
+  const { config, systemPrompt, history, userText, callTool: rawCallTool, onToolPreview } = params;
   if (config.provider === "deterministic") return null;
 
+  // Per-turn read-only tool memoization prevents wasted redundant MCP calls by the LLM.
+  const turnCache = new Map<string, { ok: boolean; data: any }>();
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const key = `${name}:${JSON.stringify(args ?? {})}`;
+    if (READ_ONLY_TOOLS.has(name) && turnCache.has(key)) {
+      return turnCache.get(key)!;
+    }
+    const res = await rawCallTool(name, args);
+    if (READ_ONLY_TOOLS.has(name) && res.ok) {
+      turnCache.set(key, res);
+    } else if (!READ_ONLY_TOOLS.has(name)) {
+      // Cart mutation invalidates cached view_cart results
+      for (const k of turnCache.keys()) {
+        if (k.startsWith("view_cart:")) turnCache.delete(k);
+      }
+    }
+    return res;
+  };
+  const trimmedHistory = compactHistory(history);
+
   if (config.provider === "gemini") {
-    return runGeminiLoop({ config, systemPrompt, history, userText, callTool, onToolPreview });
+    return runGeminiLoop({ config, systemPrompt, history: trimmedHistory, userText, callTool, onToolPreview });
   }
-  return runOpenAiCompatibleLoop({ config, systemPrompt, history, userText, callTool, onToolPreview });
+  return runOpenAiCompatibleLoop({ config, systemPrompt, history: trimmedHistory, userText, callTool, onToolPreview });
 }
 
 async function runGeminiLoop(params: {
@@ -319,7 +348,7 @@ async function runGeminiLoop(params: {
   }));
 
   const contents: any[] = [
-    ...history.slice(-8).map((h) => ({ role: h.role === "assistant" ? "model" : "user", parts: [{ text: h.text }] })),
+    ...history.map((h) => ({ role: h.role === "assistant" ? "model" : "user", parts: [{ text: h.text }] })),
     { role: "user", parts: [{ text: userText }] },
   ];
 
@@ -395,7 +424,7 @@ async function runOpenAiCompatibleLoop(params: {
 
   const messages: any[] = [
     { role: "system", content: systemPrompt },
-    ...history.slice(-8).map((h) => ({ role: h.role, content: h.text })),
+    ...history.map((h) => ({ role: h.role, content: h.text })),
     { role: "user", content: userText },
   ];
 
