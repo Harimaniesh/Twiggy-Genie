@@ -516,7 +516,10 @@ app.post("/api/auth/demo", rateLimit(30), (req, res) => {
     return void res.status(403).json({ error: "Invalid or missing CSRF token" });
   }
   try {
-    const parsed = evalProfileSchema.safeParse(
+    const demoSchema = evalProfileSchema.extend({
+      name: z.string().trim().min(1).max(64).optional(),
+    });
+    const parsed = demoSchema.safeParse(
       req.body && Object.keys(req.body).length
         ? req.body
         : { diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 500 }
@@ -526,7 +529,8 @@ app.post("/api/auth/demo", rateLimit(30), (req, res) => {
     }
     const token = core.createUser(parsed.data);
     const sess = core.getSession(token)!;
-    const updated = core.updateProfile(sess.user.id, { name: "Demo Explorer" });
+    const displayName = parsed.data.name || "Guest";
+    const updated = core.updateProfile(sess.user.id, { name: displayName });
     setAuthCookies(res, token, sess.csrfToken);
     return void res.json({
       user: core.sanitizePublicUser(updated),

@@ -948,7 +948,13 @@ function renderAuthScreen() {
       if (authMode === "demo") {
         data = await api("/api/auth/demo", {
           method: "POST",
-          body: { diet: authForm.diet, allergens: authForm.allergens, city: authForm.city, budget: Number(authForm.budget) || 500 },
+          body: {
+            name: authForm.name.trim() || undefined,
+            diet: authForm.diet,
+            allergens: authForm.allergens,
+            city: authForm.city,
+            budget: Number(authForm.budget) || 500,
+          },
         });
       } else if (authMode === "otp") {
         data = await api("/api/auth/otp/verify", { method: "POST", body: { email: authForm.email, otp: authForm.otp } });
@@ -1006,6 +1012,10 @@ function renderAuthScreen() {
           h("button", { type: "button", class: `auth-tab ${authMode === "otp" ? "active" : ""}`, text: "OTP Login", onClick: () => { authMode = "otp"; render(); } }),
           h("button", { type: "button", class: `auth-tab ${authMode === "login" ? "active" : ""}`, text: "Log In", onClick: () => { authMode = "login"; render(); } }),
           h("button", { type: "button", class: `auth-tab ${authMode === "signup" ? "active" : ""}`, text: "Sign Up", onClick: () => { authMode = "signup"; render(); } }),
+        ]),
+        authMode === "demo" && h("div", { class: "field" }, [
+          h("label", { text: "Your Name" }),
+          h("input", { class: "input", required: true, maxlength: 64, placeholder: "Enter your name", value: authForm.name, onInput: (e) => { authForm.name = e.target.value; } }),
         ]),
         authMode === "signup" && h("div", { class: "field-row" }, [
           h("div", { class: "field" }, [
@@ -1180,7 +1190,12 @@ function renderHomeView() {
     h("section", { class: "hero-banner" }, [
       h("div", {}, [
         h("span", { class: "pill pill-green", text: `${weather ? `${weather.tempC}°C ${weather.condition} • ` : ""}${state.user.profile.diet.toUpperCase()} & Allergen-Safe` }),
-        h("h2", { text: `Hi ${state.user.name.split(" ")[0]}, hungry right now?` }),
+        h("h2", {
+          text: `Hi ${(() => {
+            const first = String(state.user?.name || "").trim().split(/\s+/)[0];
+            return !first || first.toLowerCase() === "demo" ? "there" : first;
+          })()}, hungry right now?`,
+        }),
         h("div", { class: "muted", text: `Every dish shown respects your ${state.user.profile.diet} diet and blocks ${state.user.profile.allergens.join(", ") || "no extra allergens"}.` }),
         h("form", {
           class: "hero-search",
